@@ -1,0 +1,908 @@
+// Mathematical backbone shared by _cpp_sfw (cppoptlib) and _cpp_sfw_ceres.
+//
+// Each .cpp is compiled into its own .so; there are no cross-module shared
+// symbols.  Internal-linkage globals (g_fftw_plan_mutex) and function-local
+// thread_local caches are therefore independent per module, which is correct.
+//
+// Forward model:
+//   phi(a, x)  = irfft2( H · rfft2( scatter(a, x) ) )     (bilinear scatter)
+//   phi_adj(y) = irfft2( H · rfft2( y ) )                  (H is real & even)
+//
+//   H is the rfft2 of the Gaussian PSF, normalised to integrate to 1.
+//   Because H is real-valued and even (symmetric Gaussian centred at origin),
+//   its DFT is real and H[k] = conj(H[k]), so phi_adj = forward convolution.
+//
+// Frames are (Ny, Nx) row-major. Pixel pitch is isotropic by construction:
+// the position domain is [gauche, droit] on the column (x) axis and
+// [gauche, gauche + (droit-gauche)*Ny/Nx] on the row (y) axis, so a single
+// scalar pitch (droit-gauche)/Nx governs both. Square frames (Ny == Nx)
+// behave identically to the historical N×N code path.
+//
+// Closed-form gradients:
+//   p            = phi_adj(phi(a,x) - y)
+//   dL/da_k      = bilerp(p, x_k) + lambda * sign(a_k)
+//   dL/dx_k[i]   = a_k * d_bilerp/d_pi(p, x_k) * (N_i-1)/range_i
+//
+// FFT backend (selected at compile time):
+//   SFW_HAVE_FFTW3 defined  → FFTW3 (FFTW_MEASURE, thread-safe mutex,
+//   preferred) SFW_HAVE_FFTW3 not set  → Eigen/kissfft (bundled in Eigen, zero
+//   extra dep)
+//
+// SFW outer loop, atom pruning/merging, and the parallel batch driver are
+// all hoisted into this header as templates parametrised on the L-BFGS solver
+// callbacks; each .cpp supplies its own convex/joint solve lambdas.
+
+#pragma once
+
+#include <Eigen/Dense>
+
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cmath>
+#include <complex>
+#include <concepts>
+#include <memory>
+#include <stdexcept>
+#include <thread>
+#include <utility>
+#include <vector>
+#include <version>
+
+// ── Type aliases
+// ──────────────────────────────────────────────────────────────
+
+template <typename T> using Vec = Eigen::Matrix<T, Eigen::Dynamic, 1>;
+template <typename T>
+using Mat = Eigen::Matrix<T, Eigen::Dynamic, Eigen::Dynamic>;
+template <typename T>
+using MatC = Eigen::Matrix<std::complex<T>, Eigen::Dynamic, Eigen::Dynamic>;
+template <typename T> using LG = std::pair<T, Vec<T>>;
+
+// ── Thread primitive (jthread when available, std::thread fallback) ─────────
+//
+// std::jthread (C++20) RAII-joins on destruction, so the worker pools below
+// don't need an explicit join loop. Apple Clang's libc++ on macos-14 doesn't
+// ship jthread yet (`__cpp_lib_jthread` undefined), so we fall back to
+// std::thread there and add the join loop via `if constexpr` at the call site.
+namespace sfw::detail {
+#if defined(__cpp_lib_jthread) && __cpp_lib_jthread >= 201911L
+using worker_thread = std::jthread;
+inline constexpr bool worker_thread_auto_joins = true;
+#else
+using worker_thread = std::thread;
+inline constexpr bool worker_thread_auto_joins = false;
+#endif
+} // namespace sfw::detail
+
+// ── FFT2D<T> — compile-time backend selection
+// ─────────────────────────────────
+//
+// Both implementations expose:
+//   MatC<T> rfft2 (const Mat<T>&)    →  Ny×(Nx/2+1) complex  (no scaling)
+//   Mat<T>  irfft2(const MatC<T>&)   →  Ny×Nx real           (scales 1/(Ny·Nx))
+//
+// Plans/state are per-instance; thread safety is guaranteed by storing one
+// instance per thread via the thread_local CtxCache below.
+
+#ifdef SFW_HAVE_FFTW3
+// ── FFTW3 backend
+// ───────────────────────────────────────────────────────────── FFTW_MEASURE:
+// benchmarks algorithms on first use per (Ny, Nx, dtype). Plan creation is
+// serialised with g_fftw_plan_mutex (internal linkage → one mutex per .so,
+// which is correct: each module builds its own plans).
+
+#include <fftw3.h>
+#include <mutex>
+#include <type_traits>
+
+template <typename T> struct FftwTraits;
+
+template <> struct FftwTraits<float> {
+  using Plan = fftwf_plan;
+  using Cx = fftwf_complex;
+  static Plan r2c(int ny, int nx, float *in, Cx *out, unsigned f) {
+    return fftwf_plan_dft_r2c_2d(ny, nx, in, out, f);
+  }
+  static Plan c2r(int ny, int nx, Cx *in, float *out, unsigned f) {
+    return fftwf_plan_dft_c2r_2d(ny, nx, in, out, f);
+  }
+  static void exec(Plan p) { fftwf_execute(p); }
+  static void destroy(Plan p) { fftwf_destroy_plan(p); }
+};
+
+template <> struct FftwTraits<double> {
+  using Plan = fftw_plan;
+  using Cx = fftw_complex;
+  static Plan r2c(int ny, int nx, double *in, Cx *out, unsigned f) {
+    return fftw_plan_dft_r2c_2d(ny, nx, in, out, f);
+  }
+  static Plan c2r(int ny, int nx, Cx *in, double *out, unsigned f) {
+    return fftw_plan_dft_c2r_2d(ny, nx, in, out, f);
+  }
+  static void exec(Plan p) { fftw_execute(p); }
+  static void destroy(Plan p) { fftw_destroy_plan(p); }
+};
+
+static std::mutex g_fftw_plan_mutex; // internal linkage: one per .so
+
+template <std::floating_point T> struct FFT2D {
+  using Tr = FftwTraits<T>;
+  using Cx = Tr::Cx;
+
+  int Ny, Nx, Mx; // Mx = Nx/2+1
+  std::vector<T> fwd_in;
+  std::vector<std::complex<T>> fwd_out;
+  Tr::Plan plan_fwd = nullptr;
+  Tr::Plan plan_inv = nullptr;
+
+  FFT2D(int ny, int nx)
+      : Ny(ny), Nx(nx), Mx((nx / 2) + 1), fwd_in(ny * nx),
+        fwd_out(ny * ((nx / 2) + 1)) {
+    if (ny % 2 != 0 || nx % 2 != 0) {
+      throw std::invalid_argument("Ny and Nx must be even");
+    }
+    std::scoped_lock lock(g_fftw_plan_mutex);
+    plan_fwd = Tr::r2c(ny, nx, fwd_in.data(),
+                       reinterpret_cast<Cx *>(fwd_out.data()), FFTW_MEASURE);
+    plan_inv = Tr::c2r(ny, nx, reinterpret_cast<Cx *>(fwd_out.data()),
+                       fwd_in.data(), FFTW_MEASURE);
+  }
+  ~FFT2D() {
+    if (plan_fwd) {
+      Tr::destroy(plan_fwd);
+    }
+    if (plan_inv) {
+      Tr::destroy(plan_inv);
+    }
+  }
+  FFT2D(const FFT2D &) = delete;
+  FFT2D &operator=(const FFT2D &) = delete;
+  FFT2D(FFT2D &&o) noexcept
+      : Ny(o.Ny), Nx(o.Nx), Mx(o.Mx), fwd_in(std::move(o.fwd_in)),
+        fwd_out(std::move(o.fwd_out)), plan_fwd(o.plan_fwd),
+        plan_inv(o.plan_inv) {
+    o.plan_fwd = nullptr;
+    o.plan_inv = nullptr;
+  }
+
+  MatC<T> rfft2(const Mat<T> &x) {
+    for (int i = 0; i < Ny; i++) {
+      for (int j = 0; j < Nx; j++) {
+        fwd_in[(i * Nx) + j] = x(i, j);
+      }
+    }
+    Tr::exec(plan_fwd);
+    MatC<T> out(Ny, Mx);
+    for (int i = 0; i < Ny; i++) {
+      for (int j = 0; j < Mx; j++) {
+        out(i, j) = fwd_out[(i * Mx) + j];
+      }
+    }
+    return out;
+  }
+
+  Mat<T> irfft2(const MatC<T> &X) {
+    for (int i = 0; i < Ny; i++) {
+      for (int j = 0; j < Mx; j++) {
+        fwd_out[(i * Mx) + j] = X(i, j);
+      }
+    }
+    Tr::exec(plan_inv);
+    const T scale = T(1) / (T(Ny) * T(Nx));
+    Mat<T> out(Ny, Nx);
+    for (int i = 0; i < Ny; i++) {
+      for (int j = 0; j < Nx; j++) {
+        out(i, j) = fwd_in[(i * Nx) + j] * scale;
+      }
+    }
+    return out;
+  }
+};
+
+#else
+// ── Eigen/kissfft backend (fallback) ─────────────────────────────────────────
+// Uses Eigen's bundled kissfft via unsupported/Eigen/FFT (no external dep).
+// Same Ny×(Nx/2+1) half-spectrum interface as the FFTW3 backend, via a
+// row-column decomposition:
+//
+//   rfft2:  row FFTs (real→Nx cx, keep first Nx/2+1) + col FFTs on Mx columns
+//   irfft2: col inv-FFTs (cx→cx, ×1/Ny) + row inv-FFTs (cx→real, ×1/Nx)
+//             total scale = 1/(Ny·Nx) — identical to the FFTW irfft2.
+//
+// kissfft plan initialisation is trivial (twiddle precomputation, no global
+// state), so no mutex is needed here.
+
+#include <unsupported/Eigen/FFT>
+
+template <std::floating_point T> struct FFT2D {
+  using VC = Eigen::Matrix<std::complex<T>, Eigen::Dynamic, 1>;
+  using VR = Eigen::Matrix<T, Eigen::Dynamic, 1>;
+
+  int Ny, Nx, Mx; // Mx = Nx/2+1
+  Eigen::FFT<T> fft;
+
+  FFT2D(int ny, int nx) : Ny(ny), Nx(nx), Mx((nx / 2) + 1) {
+    if (ny % 2 != 0 || nx % 2 != 0) {
+      throw std::invalid_argument("Ny and Nx must be even");
+    }
+  }
+  ~FFT2D() = default;
+  FFT2D(const FFT2D &) = delete;
+  FFT2D &operator=(const FFT2D &) = delete;
+  FFT2D(FFT2D &&) = default;
+
+  // Real Ny×Nx  →  complex Ny×(Nx/2+1)  (no scaling, matches FFTW r2c)
+  MatC<T> rfft2(const Mat<T> &x) {
+    MatC<T> half(Ny, Mx);
+    VR row_re(Nx);
+    VC row_cx;
+    for (int i = 0; i < Ny; i++) {
+      row_re = x.row(i).transpose();
+      fft.fwd(row_cx, row_re); // → Nx complex (full spectrum)
+      half.row(i) = row_cx.head(Mx).transpose();
+    }
+    MatC<T> out(Ny, Mx);
+    VC col_cx(Ny);
+    VC col_cx2;
+    for (int j = 0; j < Mx; j++) {
+      col_cx = half.col(j);
+      fft.fwd(col_cx2, col_cx); // complex→complex, no scaling
+      out.col(j) = col_cx2;
+    }
+    return out;
+  }
+
+  // Complex Ny×(Nx/2+1)  →  real Ny×Nx  (scales 1/(Ny·Nx) total, matches FFTW c2r)
+  Mat<T> irfft2(const MatC<T> &X) {
+    MatC<T> half(Ny, Mx);
+    VC col_cx(Ny);
+    VC col_cx2;
+    for (int j = 0; j < Mx; j++) {
+      col_cx = X.col(j);
+      fft.inv(col_cx2, col_cx); // complex→complex, ×1/Ny
+      half.col(j) = col_cx2;
+    }
+    Mat<T> out(Ny, Nx);
+    VR row_re;
+    VC row_cx(Mx);
+    for (int i = 0; i < Ny; i++) {
+      row_cx = half.row(i).transpose(); // Mx = Nx/2+1 complex values
+      fft.inv(row_re, row_cx);          // c2r: → Nx real, ×1/Nx
+      out.row(i) = row_re.transpose();
+    }
+    return out; // total: 1/Ny × 1/Nx = 1/(Ny·Nx)
+  }
+};
+
+#endif // SFW_HAVE_FFTW3
+
+// ── Thread-local context cache
+// ──────────────────────────────────────────────── FFT plans and the PSF are
+// expensive to build; cache them per-thread per (Ny, Nx, gauche, droit, sigma,
+// dtype).  One instance per (T, thread, .so).
+
+struct CtxKey {
+  int Ny, Nx;
+  double gauche, droit, sigma;
+  [[nodiscard]] bool matches(int ny, int nx, double g, double d,
+                             double s) const {
+    return Ny == ny && Nx == nx && gauche == g && droit == d && sigma == s;
+  }
+};
+
+template <std::floating_point T> struct CtxCache {
+  CtxKey key{.Ny = 0,
+             .Nx = 0,
+             .gauche = 0.0,
+             .droit = 0.0,
+             .sigma = -1.0}; // sigma = -1 never matches a real call
+  std::unique_ptr<FFT2D<T>> f2d;
+  MatC<T> h_f;
+};
+
+template <std::floating_point T> inline CtxCache<T> &get_ctx() {
+  thread_local CtxCache<T> cache;
+  return cache;
+}
+
+// ── PSF (frequency domain)
+// ────────────────────────────────────────────────────
+//
+// Isotropic pixel pitch: range_x = droit - gauche on the column axis, and
+// range_y = range_x * Ny / Nx on the row axis so a pixel step is range_x/Nx
+// on both axes.  σ stays a single scalar in normalised units (= isotropic in
+// physical pixels, which is what SMLM cameras provide).
+
+template <std::floating_point T>
+MatC<T> build_psf(int Ny, int Nx, double gauche, double droit, double sigma,
+                  FFT2D<T> &f2d) {
+  const double range_x = droit - gauche;
+  const double range_y = range_x * static_cast<double>(Ny) / Nx;
+  const double two_s2 = 2.0 * sigma * sigma;
+  Mat<T> h(Ny, Nx);
+  for (int i = 0; i < Ny; i++) {
+    double ti = static_cast<double>(i) / Ny;
+    double tci = (ti > 0.5 ? ti - 1.0 : ti) * range_y;
+    for (int j = 0; j < Nx; j++) {
+      double tj = static_cast<double>(j) / Nx;
+      double tcj = (tj > 0.5 ? tj - 1.0 : tj) * range_x;
+      h(i, j) = T(std::exp(-((tci * tci) + (tcj * tcj)) / two_s2));
+    }
+  }
+  h /= h.sum();
+  return f2d.rfft2(h);
+}
+
+// ── Forward model (non-owning view over FFT2D + PSF + grid) ──────────────────
+// Lives as long as the CtxCache entry it points at; never construct one with
+// raw fields, always obtain it from get_model().
+//
+// Two pixel scales (row vs. column) honour the same (N-1)/range convention the
+// historical square code used; for Ny == Nx they collapse to a single scalar.
+
+template <std::floating_point T> struct ForwardModel {
+  int Ny, Nx;
+  double gauche, droit;
+  FFT2D<T> *f2d;      // non-owning
+  const MatC<T> *h_f; // non-owning
+
+  [[nodiscard]] double range_x() const { return droit - gauche; }
+  [[nodiscard]] double range_y() const {
+    return range_x() * static_cast<double>(Ny) / Nx;
+  }
+  [[nodiscard]] double pixel_scale_x() const {
+    return double(Nx - 1) / range_x();
+  }
+  [[nodiscard]] double pixel_scale_y() const {
+    return double(Ny - 1) / range_y();
+  }
+
+  [[nodiscard]] Mat<T> adj(const Mat<T> &y) const {
+    return f2d->irfft2(h_f->array() * f2d->rfft2(y).array());
+  }
+};
+
+template <std::floating_point T>
+ForwardModel<T> get_model(int Ny, int Nx, double gauche, double droit,
+                          double sigma) {
+  auto &ctx = get_ctx<T>();
+  if (!ctx.key.matches(Ny, Nx, gauche, droit, sigma)) {
+    ctx.f2d = std::make_unique<FFT2D<T>>(Ny, Nx);
+    ctx.h_f = build_psf<T>(Ny, Nx, gauche, droit, sigma, *ctx.f2d);
+    ctx.key = {Ny, Nx, gauche, droit, sigma};
+  }
+  return ForwardModel<T>{Ny, Nx, gauche, droit, ctx.f2d.get(), &ctx.h_f};
+}
+
+// ── Shared bilinear-interpolation index helper ───────────────────────────────
+// phi_fwd (scatter) and bilerp (sample) both need the same (i0, j0, di, dj)
+// from continuous pixel coordinates.  Keep the clamps in one place.
+//
+// `pi`, `pj` are continuous pixel coords on the row (y) and column (x) axes;
+// they are clamped against Ny-2 and Nx-2 respectively.
+
+struct BilerpIdx {
+  int i0, j0;
+  double di, dj;
+};
+
+inline BilerpIdx bilerp_idx(double pi, double pj, int Ny, int Nx) {
+  int i0 = std::clamp(static_cast<int>(pi), 0, Ny - 2);
+  int j0 = std::clamp(static_cast<int>(pj), 0, Nx - 2);
+  double di = std::clamp(pi - static_cast<double>(i0), 0.0, 1.0);
+  double dj = std::clamp(pj - static_cast<double>(j0), 0.0, 1.0);
+  return {.i0 = i0, .j0 = j0, .di = di, .dj = dj};
+}
+
+// ── Forward / adjoint operators
+// ───────────────────────────────────────────────
+
+template <std::floating_point T>
+Mat<T> phi_fwd(const Vec<T> &a, const Mat<T> &x, const ForwardModel<T> &m) {
+  Mat<T> sp = Mat<T>::Zero(m.Ny, m.Nx);
+  const double sc_y = m.pixel_scale_y();
+  const double sc_x = m.pixel_scale_x();
+  for (int k = 0; k < (int)a.size(); k++) {
+    auto idx = bilerp_idx((double(x(k, 0)) - m.gauche) * sc_y,
+                          (double(x(k, 1)) - m.gauche) * sc_x, m.Ny, m.Nx);
+    T ak = a(k);
+    sp(idx.i0, idx.j0) += T(ak * (1 - idx.di) * (1 - idx.dj));
+    sp(idx.i0 + 1, idx.j0) += T(ak * idx.di * (1 - idx.dj));
+    sp(idx.i0, idx.j0 + 1) += T(ak * (1 - idx.di) * idx.dj);
+    sp(idx.i0 + 1, idx.j0 + 1) += T(ak * idx.di * idx.dj);
+  }
+  return m.adj(sp);
+  // Note: phi_fwd = adj(scatter) because h_f is real & even, so the PSF
+  // convolution is its own adjoint and we reuse ForwardModel::adj here.
+}
+
+// ── Bilinear sample + gradient w.r.t. continuous pixel coords
+// ─────────────────
+
+template <std::floating_point T> struct Bilerp {
+  T val, d_pi, d_pj;
+};
+
+template <std::floating_point T>
+Bilerp<T> bilerp(const Mat<T> &p, double pi, double pj, int Ny, int Nx) {
+  auto idx = bilerp_idx(pi, pj, Ny, Nx);
+  double p00 = p(idx.i0, idx.j0);
+  double p10 = p(idx.i0 + 1, idx.j0);
+  double p01 = p(idx.i0, idx.j0 + 1);
+  double p11 = p(idx.i0 + 1, idx.j0 + 1);
+  return {T((p00 * (1 - idx.di) * (1 - idx.dj)) +
+            (p10 * idx.di * (1 - idx.dj)) + (p01 * (1 - idx.di) * idx.dj) +
+            (p11 * idx.di * idx.dj)),
+          T((-p00 * (1 - idx.dj)) + (p10 * (1 - idx.dj)) - (p01 * idx.dj) +
+            (p11 * idx.dj)),
+          T((-p00 * (1 - idx.di)) - (p10 * idx.di) + (p01 * (1 - idx.di)) +
+            (p11 * idx.di))};
+}
+
+// ── Loss + gradient
+// ───────────────────────────────────────────────────────────
+
+// l1_abs=true (default): standard BLASSO penalty lam*|a|. Subgradient sgn(a)
+// has a kink at a=0 which poisons polynomial line-search interpolation.
+// l1_abs=false (diagnostic): plain lam*a (no abs), gradient is constant +lam
+// everywhere. Tests whether the kink is the sole cause of CUBIC/QUADRATIC
+// degeneracy. NOT a valid production setup — cost is unbounded below in a;
+// only the data term keeps amplitudes from running to -inf.
+template <std::floating_point T>
+LG<T> loss_grad_a(const Vec<T> &a, const Mat<T> &x, const Mat<T> &acq,
+                  double lam, const ForwardModel<T> &m, bool l1_abs = true) {
+  const double sc_y = m.pixel_scale_y();
+  const double sc_x = m.pixel_scale_x();
+  Mat<T> res = phi_fwd(a, x, m) - acq;
+  Mat<T> p = m.adj(res);
+  T pen = l1_abs ? a.cwiseAbs().sum() : a.sum();
+  T L = (T(0.5) * res.squaredNorm()) + (T(lam) * pen);
+  Vec<T> g((int)a.size());
+  for (int k = 0; k < (int)a.size(); k++) {
+    T dpen;
+    if (l1_abs) {
+      dpen = (a(k) > T(0)) ? T(1) : (a(k) < T(0) ? T(-1) : T(0));
+    } else {
+      dpen = T(1);
+    }
+    g(k) = bilerp(p, (double(x(k, 0)) - m.gauche) * sc_y,
+                  (double(x(k, 1)) - m.gauche) * sc_x, m.Ny, m.Nx)
+               .val +
+           (T(lam) * dpen);
+  }
+  return {L, g};
+}
+
+template <std::floating_point T>
+LG<T> loss_grad_joint(const Vec<T> &params, int K, const Mat<T> &acq,
+                      double lam, const ForwardModel<T> &m,
+                      bool l1_abs = true) {
+  const double sc_y = m.pixel_scale_y();
+  const double sc_x = m.pixel_scale_x();
+  Vec<T> a = params.head(K);
+  Mat<T> x(K, 2);
+  for (int k = 0; k < K; k++) {
+    x(k, 0) = params(K + (2 * k));
+    x(k, 1) = params(K + (2 * k) + 1);
+  }
+  Mat<T> res = phi_fwd(a, x, m) - acq;
+  Mat<T> p = m.adj(res);
+  T pen = l1_abs ? a.cwiseAbs().sum() : a.sum();
+  T L = (T(0.5) * res.squaredNorm()) + (T(lam) * pen);
+  Vec<T> g = Vec<T>::Zero(3 * K);
+  for (int k = 0; k < K; k++) {
+    auto b = bilerp(p, (double(x(k, 0)) - m.gauche) * sc_y,
+                    (double(x(k, 1)) - m.gauche) * sc_x, m.Ny, m.Nx);
+    T dpen;
+    if (l1_abs) {
+      dpen = (a(k) > T(0)) ? T(1) : (a(k) < T(0) ? T(-1) : T(0));
+    } else {
+      dpen = T(1);
+    }
+    g(k) = b.val + (T(lam) * dpen);
+    g(K + (2 * k)) = a(k) * b.d_pi * T(sc_y);
+    g(K + (2 * k) + 1) = a(k) * b.d_pj * T(sc_x);
+  }
+  return {L, g};
+}
+
+// ── SFW result (shared between modules) ──────────────────────────────────────
+// Each pybind11 module binds this via py::module_local() so the two .so files
+// can coexist in the same Python process without a type-registry clash.
+
+struct SFWResult {
+  std::vector<double> a;
+  std::vector<double> x;
+  int n_spikes;
+  std::vector<double> energy;
+  double max_eta;
+  double runtime;
+};
+
+// ── Atom housekeeping ────────────────────────────────────────────────────────
+
+// Drop atoms whose amplitude lies below `tol`.
+template <std::floating_point T>
+void prune_atoms(Vec<T> &a, Mat<T> &x, double tol) {
+  const int K = (int)a.size();
+  std::vector<int> keep;
+  keep.reserve(K);
+  for (int k = 0; k < K; k++) {
+    if (double(a(k)) > tol) {
+      keep.push_back(k);
+    }
+  }
+  if (std::cmp_equal(keep.size(), K)) {
+    return;
+  }
+  Vec<T> a2(static_cast<int>(keep.size()));
+  Mat<T> x2(static_cast<int>(keep.size()), 2);
+  for (size_t i = 0; i < keep.size(); i++) {
+    a2(static_cast<int>(i)) = a(keep[i]);
+    x2.row(static_cast<int>(i)) = x.row(keep[i]);
+  }
+  a = std::move(a2);
+  x = std::move(x2);
+}
+
+// Collapse near-duplicate Diracs (Pieper-Walter 2021).  Amplitude-weighted
+// centroid for the merged position; greedy O(K^2), fine for small K.
+template <std::floating_point T>
+void atom_merge(Vec<T> &a, Mat<T> &x, double merge_dist) {
+  if (!(merge_dist > 0.0) || a.size() < 2) {
+    return;
+  }
+  const int K = (int)a.size();
+  std::vector<bool> alive(K, true);
+  for (int i = 0; i < K; i++) {
+    if (!alive[i]) {
+      continue;
+    }
+    for (int j = i + 1; j < K; j++) {
+      if (!alive[j]) {
+        continue;
+      }
+      double dx0 = double(x(i, 0)) - double(x(j, 0));
+      double dx1 = double(x(i, 1)) - double(x(j, 1));
+      double d = std::sqrt((dx0 * dx0) + (dx1 * dx1));
+      if (d >= merge_dist) {
+        continue;
+      }
+      double wi = std::abs(double(a(i)));
+      double wj = std::abs(double(a(j)));
+      double wsum = wi + wj;
+      if (wsum > 0.0) {
+        x(i, 0) = T(((wi * double(x(i, 0))) + (wj * double(x(j, 0)))) / wsum);
+        x(i, 1) = T(((wi * double(x(i, 1))) + (wj * double(x(j, 1)))) / wsum);
+      }
+      a(i) = a(i) + a(j);
+      alive[j] = false;
+    }
+  }
+  std::vector<int> kept;
+  kept.reserve(K);
+  for (int k = 0; k < K; k++) {
+    if (alive[k]) {
+      kept.push_back(k);
+    }
+  }
+  if (std::cmp_equal(kept.size(), K)) {
+    return;
+  }
+  Vec<T> a2(static_cast<int>(kept.size()));
+  Mat<T> x2(static_cast<int>(kept.size()), 2);
+  for (size_t i = 0; i < kept.size(); i++) {
+    a2(static_cast<int>(i)) = a(kept[i]);
+    x2.row(static_cast<int>(i)) = x.row(kept[i]);
+  }
+  a = std::move(a2);
+  x = std::move(x2);
+}
+
+// ── SFW outer loop ───────────────────────────────────────────────────────────
+//
+// Parametrised on two callables supplied by each backend:
+//
+//   solve_convex(Vec<T>& a, const Mat<T>& x)
+//       Convex L-BFGS over amplitudes only; mutates `a` in place.
+//
+//   solve_joint(Vec<T>& params, int K)
+//       Joint L-BFGS over amplitudes + positions (length 3K, layout
+//       [a_0..a_{K-1}, x0_0,y0_0, x0_1,y0_1, ...]); mutates `params` in place.
+//
+// merge_dist < 0  →  defaults to sigma/2.
+template <std::floating_point T, typename ConvexFn, typename JointFn>
+SFWResult run_sfw_loop(const Mat<T> &acq, const ForwardModel<T> &model,
+                       int nIter, double regul, double sigma, double tol,
+                       double merge_dist, ConvexFn &&solve_convex,
+                       JointFn &&solve_joint) {
+  if (merge_dist < 0.0) {
+    merge_dist = 0.5 * sigma;
+  }
+
+  const int Ny = model.Ny;
+  const int Nx = model.Nx;
+  const double gauche = model.gauche;
+  const double droit = model.droit;
+  const double range_x = droit - gauche;
+  const double range_y = range_x * static_cast<double>(Ny) / Nx;
+
+  auto t0 = std::chrono::steady_clock::now();
+
+  Vec<T> a(0);
+  Mat<T> x(0, 2);
+  std::vector<double> nrj_hist;
+  double max_val = 0.0;
+
+  // Cached forward image: avoids a redundant phi_fwd call at the top of
+  // each iteration (only adj is needed to compute eta).
+  Mat<T> fwd = Mat<T>::Zero(Ny, Nx);
+
+  for (int iter = 0; iter < nIter; iter++) {
+    // 1. Dual certificate eta = adj(y - phi(a,x)) / regul
+    Mat<T> residual = acq - fwd;
+    Mat<T> eta = model.adj(residual) / T(regul);
+
+    Eigen::Index ri;
+    Eigen::Index ci;
+    max_val = double(eta.cwiseAbs().maxCoeff(&ri, &ci));
+    if (max_val < 1.0) {
+      nrj_hist.push_back(double((T(0.5) * residual.squaredNorm()) +
+                                (T(regul) * a.cwiseAbs().sum())));
+      break;
+    }
+
+    // 2. New Dirac candidate.
+    // Peak detection maps pixel i → gauche + (i/N_i)*range_i, while phi_fwd
+    // maps x → (x-gauche)*(N_i-1)/range_i.  The N vs N-1 asymmetry shifts
+    // the initial position by one pixel fraction; L-BFGS corrects it.
+    // Intentionally matches the JAX implementation.
+    T xr = T(gauche + ((static_cast<double>(ri) / Ny) * range_y));
+    T xc = T(gauche + ((static_cast<double>(ci) / Nx) * range_x));
+    const int Kp = (int)a.size();
+    a.conservativeResize(Kp + 1);
+    a(Kp) = T(1);
+    x.conservativeResize(Kp + 1, 2);
+    x(Kp, 0) = xr;
+    x(Kp, 1) = xc;
+    int K = Kp + 1;
+
+    // 3. Convex step: optimise a with x fixed
+    solve_convex(a, x);
+
+    // 4. Joint step: optimise a and x together
+    {
+      Vec<T> params(3 * K);
+      params.head(K) = a;
+      for (int k = 0; k < K; k++) {
+        params(K + (2 * k)) = x(k, 0);
+        params(K + (2 * k) + 1) = x(k, 1);
+      }
+      solve_joint(params, K);
+      a = params.head(K);
+      for (int k = 0; k < K; k++) {
+        x(k, 0) = params(K + (2 * k));
+        x(k, 1) = params(K + (2 * k) + 1);
+      }
+    }
+
+    // Project amplitudes to non-negative: negative values are unphysical
+    // (negative photon count) and can arise from the unconstrained joint step.
+    a = a.cwiseMax(T(0));
+
+    // 5. Prune negligible atoms, then merge near-duplicates left by L-BFGS
+    // on the flat amplitude-split ridge.
+    prune_atoms<T>(a, x, tol);
+    atom_merge<T>(a, x, merge_dist);
+
+    // 6. Update cached forward image and record energy
+    fwd = (a.size() > 0) ? phi_fwd(a, x, model) : Mat<T>::Zero(Ny, Nx);
+    nrj_hist.push_back(double((T(0.5) * (acq - fwd).squaredNorm()) +
+                              (T(regul) * a.cwiseAbs().sum())));
+  }
+
+  double rt =
+      std::chrono::duration<double>(std::chrono::steady_clock::now() - t0)
+          .count();
+  const int ns = (int)a.size();
+  std::vector<double> ao(ns);
+  std::vector<double> xo(2 * ns);
+  for (int i = 0; i < ns; i++) {
+    ao[i] = double(a(i));
+    xo[2 * i] = double(x(i, 0));
+    xo[(2 * i) + 1] = double(x(i, 1));
+  }
+  return {.a = ao,
+          .x = xo,
+          .n_spikes = ns,
+          .energy = nrj_hist,
+          .max_eta = max_val,
+          .runtime = rt};
+}
+
+// ── Parallel batch driver ────────────────────────────────────────────────────
+// Pure work-stealing dispatch; the actual per-frame computation is the
+// caller-supplied `run_single(frame, regul) -> SFWResult` closure.  Each
+// worker thread has its own CtxCache via thread_local, so FFT plans and the
+// PSF are built lazily per thread on first use.
+
+template <std::floating_point T, typename RunSingleFn>
+std::vector<SFWResult> run_sfw_batch_impl(const std::vector<Mat<T>> &frames,
+                                          const std::vector<double> &reguls,
+                                          int n_threads,
+                                          RunSingleFn &&run_single) {
+  const int n_frames = (int)frames.size();
+  if (n_threads <= 0) {
+    n_threads = static_cast<int>(std::thread::hardware_concurrency());
+  }
+  n_threads = std::max(n_threads, 1);
+  n_threads = std::min(n_threads, n_frames);
+
+  std::vector<SFWResult> results(n_frames);
+  std::atomic<int> cursor{0};
+
+  auto worker = [&]() {
+    while (true) {
+      int i = cursor.fetch_add(1, std::memory_order_relaxed);
+      if (i >= n_frames) {
+        break;
+      }
+      results[i] = run_single(frames[i], reguls[i]);
+    }
+  };
+
+  std::vector<sfw::detail::worker_thread> threads;
+  threads.reserve(n_threads - 1);
+  for (int t = 0; t < n_threads - 1; t++) {
+    threads.emplace_back(worker);
+  }
+  worker();
+  if constexpr (!sfw::detail::worker_thread_auto_joins) {
+    for (auto &th : threads) {
+      th.join();
+    }
+  }
+  return results;
+}
+
+// ── Localised Gaussian splat renderer ────────────────────────────────────────
+// Shared between modules so both `_cpp_sfw` and `_cpp_sfw_ceres` can expose
+// `render_splat_batch` over their own (module_local) SFWResult. Pure C++ —
+// the pybind11 wrapper that allocates the py::array stays in each .cpp.
+//
+// Renders one frame's atoms as a sum of localised Gaussians into a pre-zeroed
+// `out` buffer of shape (N_out_y, N_out_x), row-major. Each atom is splatted
+// onto a ±r_px window with r_px = ceil(radius_sigmas · sigma_px) and the
+// kernel is normalised over the truncated support so total mass ≈ amplitude.
+//
+// Pixel pitch is isotropic: column-axis scale is (N_out_x-1)/range_x; row-axis
+// scale is the same physical pitch (canvas aspect must match the source frame's
+// aspect for atoms to land in the same relative positions).
+
+inline void render_splat_frame(float *out, int N_out_y, int N_out_x,
+                               double gauche, double droit, double sigma,
+                               const double *a_data, const double *x_data,
+                               int n_atoms, double radius_sigmas) {
+  if (n_atoms <= 0) {
+    return;
+  }
+  const double range_x = droit - gauche;
+  const double sc_x = double(N_out_x - 1) / range_x;
+  const double range_y = range_x * static_cast<double>(N_out_y) / N_out_x;
+  const double sc_y = double(N_out_y - 1) / range_y;
+  const double sigma_px = sigma * sc_x; // isotropic pitch → use either axis
+  const double inv_two_s2 = 0.5 / (sigma_px * sigma_px);
+  const int r_px =
+      std::max(1, static_cast<int>(std::ceil(radius_sigmas * sigma_px)));
+
+  std::vector<double> kernel;
+  kernel.reserve(static_cast<size_t>((2 * r_px) + 1) * ((2 * r_px) + 1));
+
+  for (int k = 0; k < n_atoms; k++) {
+    const size_t kx = static_cast<size_t>(k) * 2;
+    const double cy_px = (x_data[kx] - gauche) * sc_y;
+    const double cx_px = (x_data[kx + 1] - gauche) * sc_x;
+    const double ak = a_data[k];
+
+    const int i0 = std::max(0, static_cast<int>(std::floor(cy_px)) - r_px);
+    const int i1 =
+        std::min(N_out_y - 1, static_cast<int>(std::ceil(cy_px)) + r_px);
+    const int j0 = std::max(0, static_cast<int>(std::floor(cx_px)) - r_px);
+    const int j1 =
+        std::min(N_out_x - 1, static_cast<int>(std::ceil(cx_px)) + r_px);
+    if (i0 > i1 || j0 > j1) {
+      continue;
+    }
+    const int ni = (i1 - i0) + 1;
+    const int nj = (j1 - j0) + 1;
+
+    kernel.assign(static_cast<size_t>(ni) * nj, 0.0);
+    double ksum = 0.0;
+    for (int ii = 0; ii < ni; ii++) {
+      const double dy = (i0 + ii) - cy_px;
+      const double dy2 = dy * dy;
+      double *krow = kernel.data() + (static_cast<size_t>(ii) * nj);
+      for (int jj = 0; jj < nj; jj++) {
+        const double dx = (j0 + jj) - cx_px;
+        const double v = std::exp(-(dy2 + (dx * dx)) * inv_two_s2);
+        krow[jj] = v;
+        ksum += v;
+      }
+    }
+    if (ksum <= 1e-300) {
+      continue;
+    }
+    const double scale = ak / ksum;
+    for (int ii = 0; ii < ni; ii++) {
+      float *orow = out + (static_cast<size_t>(i0 + ii) * N_out_x) + j0;
+      const double *krow = kernel.data() + (static_cast<size_t>(ii) * nj);
+      for (int jj = 0; jj < nj; jj++) {
+        orow[jj] += static_cast<float>(krow[jj] * scale);
+      }
+    }
+  }
+}
+
+// Renders a batch of frames into a pre-allocated, pre-zeroed `out` buffer of
+// shape (n_frames, N_out_y, N_out_x), row-major. Caller owns thread-count
+// clamping past 0/HW concurrency. SFWResult is the same C++ struct in every
+// module; only the pybind binding is module_local, so passing &results from a
+// header is safe.
+
+inline void render_splat_batch_raw(const std::vector<SFWResult> &results,
+                                   float *out, int N_out_y, int N_out_x,
+                                   double gauche, double droit, double sigma,
+                                   int n_threads, double radius_sigmas) {
+  const int n_frames = static_cast<int>(results.size());
+  if (n_frames == 0) {
+    return;
+  }
+  int nthr = n_threads;
+  if (nthr <= 0) {
+    nthr = static_cast<int>(std::thread::hardware_concurrency());
+  }
+  nthr = std::max(nthr, 1);
+  nthr = std::min(nthr, n_frames);
+
+  struct FrameView {
+    const double *a;
+    const double *x;
+    int n;
+  };
+  std::vector<FrameView> views(n_frames);
+  for (int i = 0; i < n_frames; i++) {
+    const auto &r = results[i];
+    const int n = static_cast<int>(r.a.size());
+    views[i] = {.a = n > 0 ? r.a.data() : nullptr,
+                .x = n > 0 ? r.x.data() : nullptr,
+                .n = n};
+  }
+  const size_t slice_stride =
+      static_cast<size_t>(N_out_y) * static_cast<size_t>(N_out_x);
+
+  std::atomic<int> cursor{0};
+  auto worker = [&]() {
+    while (true) {
+      int i = cursor.fetch_add(1, std::memory_order_relaxed);
+      if (i >= n_frames) {
+        break;
+      }
+      const FrameView &v = views[i];
+      render_splat_frame(out + (static_cast<size_t>(i) * slice_stride),
+                         N_out_y, N_out_x, gauche, droit, sigma, v.a, v.x, v.n,
+                         radius_sigmas);
+    }
+  };
+  std::vector<sfw::detail::worker_thread> threads;
+  threads.reserve(nthr - 1);
+  for (int t = 0; t < nthr - 1; t++) {
+    threads.emplace_back(worker);
+  }
+  worker();
+  if constexpr (!sfw::detail::worker_thread_auto_joins) {
+    for (auto &th : threads) {
+      th.join();
+    }
+  }
+}

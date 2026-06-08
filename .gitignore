@@ -1,0 +1,38 @@
+# Python-generated files
+__pycache__/
+*.py[oc]
+build/
+dist/
+wheels/
+*.egg-info
+.coverage
+
+# build
+*.so
+*.dylib
+
+# Virtual environments
+.venv
+
+# Mac OS
+.DS_Store
+
+# Dev validation
+fig/
+graph/
+*.html
+*.csv
+*.stl
+*.xlsx
+
+# Trubo SFW specific
+datasets/*.tif
+*.npz
+checkpoints/
+reconstructions/
+
+# Denoyelle
+sfw4blasso/
+experiments/**.png
+experiments/**.json
+experiments/benchmark_modules/

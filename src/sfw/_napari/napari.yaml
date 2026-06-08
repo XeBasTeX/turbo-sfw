@@ -1,0 +1,11 @@
+name: og-smlm
+display_name: OG-SMLM Sliding Frank-Wolfe
+schema_version: 0.2.0
+contributions:
+  commands:
+    - id: og-smlm.reconstruct
+      title: Reconstruct SMLM stack
+      python_name: sfw._napari._widget:reconstruct_widget
+  widgets:
+    - command: og-smlm.reconstruct
+      display_name: SFW Reconstruction

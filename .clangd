@@ -1,0 +1,84 @@
+# clangd configuration for turbo_sfw C++ sources.
+#
+# The canonical build is CMake (see CMakeLists.txt); this file mirrors its
+# include / compile flags so clangd-as-LSP works without compile_commands.json.
+# When CMakeLists.txt changes, update this file too.
+#
+# Machine-specific paths that may need updating:
+#   PYTHON_INC — changes with the Python version managed by uv
+#   PB11_INC   — lives in .venv, rebuilt by `uv sync`
+#   All /opt/homebrew paths are stable on Apple Silicon; on Intel Mac or Linux
+#   replace with the output of `brew --prefix <pkg>` or the system path.
+#
+# ── Fragment 1: applies to ALL .cpp files in this project ─────────────────────
+
+CompileFlags:
+  Compiler: clang++
+  Add:
+    - -std=c++20
+
+    # Warnings — match the build scripts, minus optimisation flags that clangd
+    # ignores (-O3, -march=native, -ffast-math have no effect on analysis).
+    - -Wall
+    - -Wextra
+    - -Wno-overloaded-virtual     # cppoptlib CRTP hides base virtual (suppressed in source too)
+    - -Wno-unused-parameter       # common with pybind11 void-cast boilerplate
+
+    # Python C API (update if `uv python` switches versions)
+    - -I/Users/bastien/.local/share/uv/python/cpython-3.14.0-macos-aarch64-none/include/python3.14
+
+    # pybind11 (inside .venv; rebuilt by `uv sync`)
+    - -I/Users/bastien/Documents/Travail/taff/sfw/turbo_sfw/.venv/lib/python3.14/site-packages/pybind11/include
+
+    # Eigen (header-only)
+    - -I/opt/homebrew/opt/eigen/include/eigen3
+
+    # FFTW (double + float headers live in the same directory)
+    - -I/opt/homebrew/opt/fftw/include
+
+    # Ceres Solver + glog (glog is a transitive dependency of Ceres)
+    - -I/opt/homebrew/opt/ceres-solver/include
+    - -I/opt/homebrew/opt/glog/include
+
+    # cppoptlib (header-only, bundled in third_party/)
+    - -I/Users/bastien/Documents/Travail/taff/sfw/turbo_sfw/third_party/cppoptlib/include
+
+    # Project-local shared header (cpp_sfw_common.hpp lives in src/sfw/_cpp/)
+    - -I/Users/bastien/Documents/Travail/taff/sfw/turbo_sfw/src/sfw/_cpp
+
+---
+# ── Fragment 2: Ceres backend only ────────────────────────────────────────────
+# glog 0.7.1 requires GLOG_USE_GLOG_EXPORT to pull in its export macros.
+# Without this, including <ceres/ceres.h> → <glog/logging.h> → export.h errors.
+
+If:
+  PathMatch: src/sfw/_cpp/cpp_sfw_ceres\.cpp
+
+CompileFlags:
+  Add:
+    - -DGLOG_USE_GLOG_EXPORT
+
+---
+# ── Fragment 3: diagnostics ────────────────────────────────────────────────────
+
+Diagnostics:
+  # Suppress specific compiler warnings globally if needed
+  Suppress: 
+    - "pp_file_not_found"
+
+  ClangTidy:
+    Add: 
+      - modernize-*
+      - performance-*
+      - bugprone-*
+      - readability-*
+    Remove:
+      - bugprone-narrowing-conversions
+      - bugprone-easily-swappable-parameters # numeric APIs naturally take many same-typed args; pybind11 binds by keyword
+      - performance-unnecessary-value-param
+      - modernize-use-trailing-return-type   # stylistic; conflicts with existing code
+      - readability-magic-numbers            # too noisy for numeric code
+      - readability-identifier-length        # k, N, etc. are conventional in math code
+
+      # DANGER ZONE WARNING: Consider adding this next one!
+      - modernize-use-auto

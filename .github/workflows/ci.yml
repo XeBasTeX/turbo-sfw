@@ -1,0 +1,140 @@
+name: CI
+
+# Quality gate for every push to main and every PR. Runs the lint/format/type
+# checks on a single fast runner, the full pytest suite across {Linux, macOS} ×
+# {Python 3.12, 3.13}, and a final sdist build-and-install smoke check.
+#
+# Release builds (wheels + PyPI publish) live in wheels.yml and only fire on
+# tags; this workflow exists to catch regressions before they reach the tag.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  lint:
+    name: Lint (ruff + ty)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+
+      - uses: astral-sh/setup-uv@v8.2.0
+        with:
+          enable-cache: true
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+
+      # `--no-install-project` skips building the C++ extension; the optional
+      # extras still install jax / torch / napari / matplotlib so ty can resolve
+      # those imports in bench/example scripts.
+      - name: Install dev + optional extras (no project build)
+        run: uv sync --extra all --extra dev --no-install-project
+
+      - name: ruff format --check
+        run: uv run ruff format --check .
+
+      - name: ruff check
+        run: uv run ruff check .
+
+      - name: ty check
+        run: uv run ty check
+
+  test:
+    name: Test (${{ matrix.os }} · py${{ matrix.python-version }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-14]
+        python-version: ["3.12", "3.13"]
+    env:
+      # Needed on macOS where Ceres' libomp and torch's libomp would otherwise
+      # refuse to coexist. Harmless on Linux.
+      KMP_DUPLICATE_LIB_OK: "TRUE"
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: System deps (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libeigen3-dev libceres-dev libfftw3-dev xvfb
+
+      # Pulls in the bundle of Qt libs (libEGL, xcb-*, xkbcommon-*, dbus) that
+      # napari/pytest-qt need on headless Linux runners. No-op on macOS.
+      - name: Qt runtime libs (Linux)
+        if: runner.os == 'Linux'
+        uses: tlambert03/setup-qt-libs@v1
+
+      - name: System deps (macOS)
+        if: runner.os == 'macOS'
+        run: brew install eigen ceres-solver fftw
+
+      - uses: astral-sh/setup-uv@v8.2.0
+        with:
+          enable-cache: true
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Install with all extras (editable C++ build)
+        run: uv sync --extra all --extra dev
+
+      - name: Smoke-import both C++ backends
+        run: |
+          uv run python -c "import sfw, sfw._cpp_sfw; print('cppoptlib:', sfw._cpp_sfw.fft_backend)"
+          uv run python -c "import sfw._cpp_sfw_ceres; print('ceres:    ', sfw._cpp_sfw_ceres.fft_backend)"
+
+      # napari/pytest-qt tests need a Qt platform; on Linux that's xvfb. macOS
+      # ships a real WindowServer so no wrapper is needed.
+      - name: pytest (Linux, via xvfb)
+        if: runner.os == 'Linux'
+        run: xvfb-run -a uv run pytest tests/ -q
+
+      - name: pytest (macOS)
+        if: runner.os == 'macOS'
+        run: uv run pytest tests/ -q
+
+  build-sdist:
+    # Catches packaging bugs (missing files in sdist, broken scikit-build config)
+    # before they show up in the release pipeline.
+    name: Build + install sdist
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+
+      - name: System deps for from-sdist build
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libeigen3-dev libfftw3-dev
+
+      - name: Build sdist
+        run: |
+          pip install build
+          python -m build --sdist
+
+      - name: Install from sdist and import
+        run: |
+          pip install dist/og_smlm-*.tar.gz
+          python -c "import sfw, sfw._cpp_sfw; print('sdist install OK')"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: sdist
+          path: dist/og_smlm-*.tar.gz
+          retention-days: 14
