@@ -2253,6 +2253,7 @@ wheels = [
 name = "og-smlm"
 source = { editable = "." }
 dependencies = [
+    { name = "matplotlib" },
     { name = "numpy", version = "2.3.5", source = { registry = "https://pypi.org/simple" }, marker = "platform_machine == 'x86_64' and sys_platform == 'darwin'" },
     { name = "numpy", version = "2.4.6", source = { registry = "https://pypi.org/simple" }, marker = "platform_machine != 'x86_64' or sys_platform != 'darwin'" },
     { name = "photutils" },
@@ -2307,6 +2308,7 @@ requires-dist = [
     { name = "jax", extras = ["cpu"], marker = "extra == 'jax'", specifier = ">=0.4.35" },
     { name = "magicgui", marker = "extra == 'dev'", specifier = ">=0.9" },
     { name = "magicgui", marker = "extra == 'napari'", specifier = ">=0.9" },
+    { name = "matplotlib", specifier = ">=3.10.9" },
     { name = "matplotlib", marker = "extra == 'napari'", specifier = ">=3.9" },
     { name = "matplotlib", marker = "extra == 'torch'", specifier = ">=3.9" },
     { name = "napari", extras = ["all"], marker = "extra == 'dev'", specifier = ">=0.5" },

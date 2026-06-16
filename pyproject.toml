@@ -28,6 +28,7 @@ dependencies = [
     "pot>=0.9.4",
     "tqdm>=4.66",
     "tifffile>=2024.8",
+    "matplotlib>=3.10.9",
 ]
 
 [project.optional-dependencies]

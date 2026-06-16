@@ -21,7 +21,7 @@ from sfw import estimate_background, render
 # ---------------------------------------------------------------------------
 # Load one frame
 # ---------------------------------------------------------------------------
-STACK_PATH = Path("mdpi_smlm/real_data_smlm.tif")
+STACK_PATH = Path("data_smlm/real_data_smlm.tif")
 FRAME_IDX = 0  # change to any frame index
 
 if not STACK_PATH.exists():
@@ -60,10 +60,12 @@ print(f"PSF sigma: {sigma:.4f} normalized  ({SIGMA_NM:.1f} nm)")
 # Reconstruction
 # ---------------------------------------------------------------------------
 run = sfw.create_runner(
-    Ny=Ny, Nx=Nx,
-    gauche=0.0, droit=1.0,
+    Ny=Ny,
+    Nx=Nx,
+    gauche=0.0,
+    droit=1.0,
     sigma=sigma,
-    backend="cpp",       # "ceres" also works on macOS ARM
+    backend="cpp",  # "ceres" also works on macOS ARM
     max_spikes=160,
 )
 
@@ -77,13 +79,15 @@ print(
 # result.a  — list of amplitudes (length n_spikes)
 # result.x  — flattened positions, reshape to (n_spikes, 2); columns are [y, x]
 positions = np.array(result.x).reshape(result.n_spikes, 2)  # (n_spikes, 2)
-amplitudes = np.array(result.a)                              # (n_spikes,)
+amplitudes = np.array(result.a)  # (n_spikes,)
 
 # ---------------------------------------------------------------------------
 # Render super-resolved image
 # ---------------------------------------------------------------------------
-render_sigma = sigma / 4   # sharper than acquisition PSF
-img = render.gaussian_image(amplitudes, positions, N=4 * Nx, sigma=render_sigma, N_y=4 * Ny)
+render_sigma = sigma / 4  # sharper than acquisition PSF
+img = render.gaussian_image(
+    amplitudes, positions, N=4 * Nx, sigma=render_sigma, N_y=4 * Ny
+)
 print(f"Super-resolved image: {img.shape}")
 
 # ---------------------------------------------------------------------------
@@ -95,7 +99,9 @@ axes[0].imshow(frame, cmap="gray", origin="upper")
 axes[0].scatter(
     positions[:, 1] * Nx,  # x in pixels
     positions[:, 0] * Ny,  # y in pixels
-    s=10, c="r", linewidths=0,
+    s=10,
+    c="r",
+    linewidths=0,
 )
 axes[0].set_title(f"Acquisition + {result.n_spikes} detected molecules")
 axes[0].axis("off")
