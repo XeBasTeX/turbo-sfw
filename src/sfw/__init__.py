@@ -68,9 +68,9 @@ def create_runner(
     Ny, Nx, gauche, droit, sigma : domain parameters.  Pass ``Ny == Nx`` for
         square frames.  The cpp/ceres and JAX backends support rectangular
         frames; the torch backend assumes square.
-    backend : ``'cpp'`` (default, fast path), ``'jax'``, or ``'torch'``
+    backend : ``'cpp'`` (default), ``'ceres'``, ``'jax'``, or ``'torch'``
     **kwargs :
-        cpp   — forwarded to ``_cpp_sfw.run_sfw`` (e.g. ``max_spikes``)
+        cpp/ceres — forwarded to ``run_sfw`` (e.g. ``max_spikes``)
         JAX   — forwarded to ``make_sfw_static`` (e.g. ``max_spikes``, ``lbfgs_maxiter``)
         torch — ``nIter`` (default 20)
 
@@ -79,13 +79,22 @@ def create_runner(
     run : callable
         ``run(acquis, regul) -> SFWResult``
     """
-    if backend == "cpp":
-        if not _CPP_AVAILABLE:
-            raise ImportError(
-                "C++ backend extension `_cpp_sfw` is not available — "
-                "reinstall the wheel via `pip install --force-reinstall og-smlm`."
-            )
-        from sfw import _cpp_sfw
+    if backend in ("cpp", "ceres"):
+        if backend == "ceres":
+            if not _CERES_AVAILABLE:
+                raise ImportError(
+                    "Ceres backend extension `_cpp_sfw_ceres` is not available — "
+                    "macOS wheels include it; on Linux build from source with "
+                    "`apt install libceres-dev` then `pip install --no-binary og-smlm og-smlm`."
+                )
+            from sfw import _cpp_sfw_ceres as _ext
+        else:
+            if not _CPP_AVAILABLE:
+                raise ImportError(
+                    "C++ backend extension `_cpp_sfw` is not available — "
+                    "reinstall the wheel via `pip install --force-reinstall og-smlm`."
+                )
+            from sfw import _cpp_sfw as _ext
 
         max_spikes = kwargs.pop("max_spikes", 160)
         cpp_kwargs = dict(kwargs)
@@ -94,7 +103,7 @@ def create_runner(
         cpp_kwargs.setdefault("sigma", sigma)
 
         def _run(acquis, regul):
-            return _cpp_sfw.run_sfw(acquis, regul, max_spikes, **cpp_kwargs)
+            return _ext.run_sfw(acquis, regul, max_spikes, **cpp_kwargs)
 
         return _run
 
@@ -129,7 +138,7 @@ def create_runner(
 
         return _run
 
-    raise ValueError(f"backend must be 'cpp', 'jax', or 'torch', got {backend!r}")
+    raise ValueError(f"backend must be 'cpp', 'ceres', 'jax', or 'torch', got {backend!r}")
 
 
 # name -> (module path, requires torch?, requires jax?). `run_jax` lives in
