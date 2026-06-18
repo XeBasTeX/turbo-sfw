@@ -89,11 +89,11 @@ clean:
 # tag BEFORE pushing (otherwise the build falls back to fallback_version).
 #
 # Override paths via:
-#     make copy PUBLIC_DIR=../somewhere PUBLIC_REPO=org/og-smlm
+#     make copy PUBLIC_DIR=../somewhere PUBLIC_REPO=org/turbo-sfw
 # ---------------------------------------------------------------------------
 
 PUBLIC_DIR   ?= ../og-smlm
-PUBLIC_REPO  ?= XeBasTeX/og-smlm
+PUBLIC_REPO  ?= XeBasTeX/turbo-sfw
 PRIVATE_REPO := XeBasTeX/og-smlm-private
 
 copy:

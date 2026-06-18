@@ -48,7 +48,7 @@ def main() -> None:
     )
     p.add_argument("--regul", type=float, default=8e-2, help="L1 regularisation λ")
     p.add_argument("--max-spikes", type=int, default=200, help="max SFW iterations")
-    p.add_argument("--backend", default="cpp", choices=["cpp", "ceres", "jax", "torch"])
+    p.add_argument("--backend", default="cpp", choices=["cpp", "ceres"])
     p.add_argument(
         "--super-factor", type=int, default=10, help="super-resolution factor"
     )

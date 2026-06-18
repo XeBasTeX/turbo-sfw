@@ -25,17 +25,14 @@ dependencies = [
     "numpy>=2.1",
     "scikit-image>=0.24",
     "photutils>=2.3",
-    "pot>=0.9.4",
     "tqdm>=4.66",
     "tifffile>=2024.8",
 ]
 
 [project.optional-dependencies]
-jax = ["jax[cpu]>=0.4.35", "optax>=0.2.7"]
-torch = ["torch>=2.4.1", "torchvision", "matplotlib>=3.9"]
 napari = ["napari[all]>=0.5", "magicgui>=0.9", "matplotlib>=3.9"]
 astro = ["stpsf>=2.1.0", "astropy>=6", "matplotlib>=3.9"]
-all = ["og-smlm[jax,torch,napari,astro]"]
+all = ["og-smlm[napari,astro]"]
 dev = [
     "pytest>=9",
     "pytest-qt>=4.4",
@@ -56,10 +53,10 @@ sfw-reconstruct = "sfw.cli:main"
 og-smlm = "sfw._napari:napari.yaml"
 
 [project.urls]
-Homepage = "https://github.com/XeBasTeX/og-smlm"
-Repository = "https://github.com/XeBasTeX/og-smlm"
-Issues = "https://github.com/XeBasTeX/og-smlm/issues"
-Changelog = "https://github.com/XeBasTeX/og-smlm/blob/main/CHANGELOG.md"
+Homepage = "https://github.com/XeBasTeX/turbo-sfw"
+Repository = "https://github.com/XeBasTeX/turbo-sfw"
+Issues = "https://github.com/XeBasTeX/turbo-sfw/issues"
+Changelog = "https://github.com/XeBasTeX/turbo-sfw/blob/main/CHANGELOG.md"
 
 # ---------------------------------------------------------------------------
 # Build backend: scikit-build-core (CMake-driven) + pybind11.
@@ -136,15 +133,3 @@ environment = { MACOSX_DEPLOYMENT_TARGET = "14.0" }
 testpaths = ["tests"]
 # src-layout: pytest discovers the installed `sfw` package, not the source tree.
 # pythonpath kept off intentionally — use `pip install -e .` for development.
-
-# ---------------------------------------------------------------------------
-# Dev convenience: PyTorch CUDA index for non-darwin platforms.
-# ---------------------------------------------------------------------------
-[[tool.uv.index]]
-name = "pytorch-cu126"
-url = "https://download.pytorch.org/whl/cu126"
-explicit = true
-
-[tool.uv.sources]
-torch = [{ index = "pytorch-cu126", marker = "sys_platform != 'darwin'" }]
-torchvision = [{ index = "pytorch-cu126", marker = "sys_platform != 'darwin'" }]

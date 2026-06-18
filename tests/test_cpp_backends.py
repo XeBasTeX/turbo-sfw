@@ -4,10 +4,10 @@ Both backends (``sfw._cpp_sfw`` cppoptlib, ``sfw._cpp_sfw_ceres`` Ceres)
 are parametrized through the ``backend`` fixture below. Modules not built
 on this host are skipped automatically.
 
-The two implementations differ in optimiser strategy (cppoptlib uses a
-Wolfe line search, Ceres uses BISECTION + Wolfe-driven L-BFGS, JAX uses a
-fixed-step L-BFGS), so we check physical correctness — positions close to
-ground truth, energy non-increasing — rather than bitwise equality.
+The two implementations differ in optimiser strategy (cppoptlib uses a Wolfe
+line search, Ceres uses BISECTION + Wolfe-driven L-BFGS), so we check physical
+correctness — positions close to ground truth, energy non-increasing — rather
+than bitwise equality.
 """
 
 from __future__ import annotations
@@ -68,14 +68,6 @@ def two_spikes():
     return pos, amp
 
 
-def _run_jax(acquis, regul, nIter):
-    from sfw.jax_sfw import make_sfw_dynamic
-    import jax.numpy as jnp
-
-    run = make_sfw_dynamic(acquis.shape[0], acquis.shape[1], GAUCHE, DROIT, SIGMA)
-    return run(jnp.asarray(acquis, dtype=jnp.float32), regul, nIter)
-
-
 # ── tests ────────────────────────────────────────────────────────────────────
 
 
@@ -100,22 +92,18 @@ class TestOneSpike:
         assert res.n_spikes >= 1
         assert closest_dist(np.array(res.x).reshape(-1, 2), pos[0]) < TOL_POS
 
-    def test_matches_jax_position(self, backend, one_spike):
+    def test_recovers_ground_truth_position(self, backend, one_spike):
         run_sfw, dtype = backend
         pos, amp = one_spike
         acquis = make_synth_frame(pos, amp, dtype=dtype)
-        jax_res = _run_jax(acquis, REGUL, nIter=8)
         cpp_res = run_sfw(
             acquis, REGUL, nIter=8, gauche=GAUCHE, droit=DROIT, sigma=SIGMA
         )
-
-        assert jax_res.n_spikes >= 1 and cpp_res.n_spikes >= 1
+        assert cpp_res.n_spikes >= 1
         cx = np.array(cpp_res.x).reshape(-1, 2)
-        for j_pos in jax_res.x.reshape(-1, 2):
-            nearest = np.linalg.norm(cx - j_pos, axis=1).min()
-            assert nearest < TOL_POS, (
-                f"JAX spike {j_pos} has no C++ counterpart within {TOL_POS:.4f}"
-            )
+        assert closest_dist(cx, pos[0]) < TOL_POS, (
+            f"GT spike {pos[0]} has no recovered counterpart within {TOL_POS:.4f}"
+        )
 
     def test_energy_non_increasing(self, backend, one_spike):
         run_sfw, dtype = backend
@@ -128,24 +116,6 @@ class TestOneSpike:
             assert nrj[i] <= nrj[i - 1] + 1e-3, (
                 f"Energy increased: {nrj[i - 1]:.4e} -> {nrj[i]:.4e}"
             )
-
-    def test_energy_close_to_jax(self, backend, one_spike):
-        run_sfw, dtype = backend
-        pos, amp = one_spike
-        acquis = make_synth_frame(pos, amp, dtype=dtype)
-        jax_res = _run_jax(acquis, REGUL, nIter=8)
-        cpp_res = run_sfw(
-            acquis, REGUL, nIter=8, gauche=GAUCHE, droit=DROIT, sigma=SIGMA
-        )
-
-        jnrj = float(jax_res.nrj[-1]) if len(jax_res.nrj) > 0 else float("nan")
-        cnrj = cpp_res.energy[-1] if len(cpp_res.energy) > 0 else float("nan")
-        relerr = abs(cnrj - jnrj) / (abs(jnrj) + 1e-8)
-        # Ceres BISECTION + Wolfe may converge a little deeper than JAX's
-        # fixed-step L-BFGS; 20% slack covers both backends.
-        assert relerr < 0.20, (
-            f"Energy relative diff {relerr:.3f}: C++={cnrj:.4e}, JAX={jnrj:.4e}"
-        )
 
 
 class TestTwoSpikes:
@@ -241,21 +211,3 @@ class TestRectangular:
         assert len(results) == 2
         for r in results:
             assert r.n_spikes >= 1
-
-
-class TestJaxRectangular:
-    """JAX dynamic backend on rectangular frames."""
-
-    @pytest.mark.parametrize(
-        "shape", [(64, 96), (96, 64)], ids=["wide_64x96", "tall_96x64"]
-    )
-    def test_single_spike_recovered(self, shape):
-        Ny, Nx = shape
-        range_x = DROIT - GAUCHE
-        range_y = range_x * Ny / Nx
-        gt = [[GAUCHE + 0.5 * range_y, GAUCHE + 0.5 * range_x]]
-        acquis = make_synth_frame(gt, [1.0], N=Nx, Ny=Ny, dtype=np.float32)
-        res = _run_jax(acquis, REGUL, nIter=8)
-        assert res.n_spikes >= 1
-        x_arr = np.array(res.x).reshape(-1, 2)
-        assert closest_dist(x_arr, gt[0]) < 3.0 * range_x / Nx

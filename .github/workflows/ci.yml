@@ -33,8 +33,8 @@ jobs:
           python-version: "3.12"
 
       # `--no-install-project` skips building the C++ extension; the optional
-      # extras still install jax / torch / napari / matplotlib so ty can resolve
-      # those imports in bench/example scripts.
+      # extras still install napari / astro / matplotlib so ty can resolve those
+      # imports in the example scripts.
       - name: Install dev + optional extras (no project build)
         run: uv sync --extra all --extra dev --no-install-project
 
@@ -56,8 +56,9 @@ jobs:
         os: [ubuntu-latest, macos-14]
         python-version: ["3.12", "3.13"]
     env:
-      # Needed on macOS where Ceres' libomp and torch's libomp would otherwise
-      # refuse to coexist. Harmless on Linux.
+      # Needed on macOS where Ceres pulls in a second libomp (via
+      # libopenblas/libcholmod) that would otherwise refuse to coexist with the
+      # one already loaded. Harmless on Linux.
       KMP_DUPLICATE_LIB_OK: "TRUE"
     steps:
       - uses: actions/checkout@v6
@@ -107,9 +108,15 @@ jobs:
 
   build-sdist:
     # Catches packaging bugs (missing files in sdist, broken scikit-build config)
-    # before they show up in the release pipeline.
+    # before they show up in the release pipeline. libceres-dev is installed so
+    # the from-source Ceres backend is compiled and imported too — that path is
+    # what Linux users hit (the manylinux wheels ship cppoptlib only).
     name: Build + install sdist
     runs-on: ubuntu-latest
+    env:
+      # Ceres pulls in a second libomp via libopenblas/libcholmod; allow it to
+      # coexist with the one already loaded when importing the backend.
+      KMP_DUPLICATE_LIB_OK: "TRUE"
     steps:
       - uses: actions/checkout@v6
 
@@ -121,17 +128,18 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            libeigen3-dev libfftw3-dev
+            libeigen3-dev libfftw3-dev libceres-dev
 
       - name: Build sdist
         run: |
           pip install build
           python -m build --sdist
 
-      - name: Install from sdist and import
+      - name: Install from sdist and import both backends
         run: |
           pip install dist/og_smlm-*.tar.gz
-          python -c "import sfw, sfw._cpp_sfw; print('sdist install OK')"
+          python -c "import sfw, sfw._cpp_sfw; print('cppoptlib import OK')"
+          python -c "import sfw._cpp_sfw_ceres; print('ceres import OK')"
 
       - uses: actions/upload-artifact@v7
         with:

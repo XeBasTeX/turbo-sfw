@@ -3,7 +3,7 @@
 Usage::
 
     sfw-reconstruct stack.tif --output out.npz
-    sfw-reconstruct stack.tif --output out.npz --backend jax --n-frames 100
+    sfw-reconstruct stack.tif --output out.npz --backend ceres --n-frames 100
 
 Defaults to the C++ (cppoptlib) backend. The output ``.npz`` contains:
 
@@ -59,7 +59,7 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     p.add_argument(
         "--backend",
-        choices=("cpp", "ceres", "jax", "torch"),
+        choices=("cpp", "ceres"),
         default="cpp",
         help="Solver backend (default cpp).",
     )
@@ -73,13 +73,7 @@ def _build_parser() -> argparse.ArgumentParser:
         "--n-threads",
         type=int,
         default=0,
-        help="Threads for cpp/ceres batch runner (0 = hardware concurrency).",
-    )
-    p.add_argument(
-        "--checkpoint-dir",
-        type=Path,
-        default=None,
-        help="Optional checkpoint directory (jax/torch backends only).",
+        help="Threads for the cpp/ceres batch runner (0 = hardware concurrency).",
     )
     return p
 
@@ -134,44 +128,6 @@ def _run_cpp(frames, reguls, *, backend, sigma, gauche, droit, max_spikes, n_thr
     return [(np.asarray(r.a), np.asarray(r.x)) for r in results]
 
 
-def _run_jax(frames, *, lambda_scale, sigma, gauche, droit, max_spikes, checkpoint_dir):
-    from sfw.runners import run_jax_parallel
-
-    Ny = frames.shape[1]
-    Nx = frames.shape[2]
-    results = run_jax_parallel(
-        list(frames),
-        gauche,
-        droit,
-        Ny,
-        Nx,
-        sigma,
-        lambda_scale,
-        max_spikes,
-        checkpoint_dir=checkpoint_dir,
-    )
-    return [(np.asarray(r.a), np.asarray(r.x)) if r else (None, None) for r in results]
-
-
-def _run_torch(
-    frames, *, lambda_scale, sigma, gauche, droit, max_spikes, checkpoint_dir
-):
-    from sfw.runners import run_cpu
-
-    N_ech = frames.shape[1]
-    results = run_cpu(
-        list(frames),
-        gauche,
-        droit,
-        N_ech,
-        sigma,
-        lambda_scale,
-        max_spikes,
-        checkpoint_dir=checkpoint_dir,
-    )
-    return [(np.asarray(r.a), np.asarray(r.x)) if r else (None, None) for r in results]
-
-
 def main(argv: list[str] | None = None) -> int:
     args = _build_parser().parse_args(argv)
 
@@ -198,37 +154,16 @@ def main(argv: list[str] | None = None) -> int:
 
     print(f"[+] Reconstructing with backend = {args.backend}")
     t0 = time.time()
-    if args.backend in ("cpp", "ceres"):
-        per_frame = _run_cpp(
-            stack,
-            reguls,
-            backend=args.backend,
-            sigma=sigma,
-            gauche=args.gauche,
-            droit=args.droit,
-            max_spikes=args.max_spikes,
-            n_threads=args.n_threads,
-        )
-    elif args.backend == "jax":
-        per_frame = _run_jax(
-            stack,
-            lambda_scale=args.lambda_scale,
-            sigma=sigma,
-            gauche=args.gauche,
-            droit=args.droit,
-            max_spikes=args.max_spikes,
-            checkpoint_dir=args.checkpoint_dir,
-        )
-    else:
-        per_frame = _run_torch(
-            stack,
-            lambda_scale=args.lambda_scale,
-            sigma=sigma,
-            gauche=args.gauche,
-            droit=args.droit,
-            max_spikes=args.max_spikes,
-            checkpoint_dir=args.checkpoint_dir,
-        )
+    per_frame = _run_cpp(
+        stack,
+        reguls,
+        backend=args.backend,
+        sigma=sigma,
+        gauche=args.gauche,
+        droit=args.droit,
+        max_spikes=args.max_spikes,
+        n_threads=args.n_threads,
+    )
     elapsed = time.time() - t0
     print(f"[+] Reconstruction done in {elapsed:.1f} s")
 

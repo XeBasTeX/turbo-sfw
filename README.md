@@ -12,16 +12,14 @@ Three faces:
 - **CLI** — `sfw-reconstruct stack.tif --output out.npz` for headless / HPC runs
 - **napari plugin** — interactive reconstruction in the napari viewer
 
-The fast path is a C++ pybind11 backend (cppoptlib L-BFGS, optional Ceres).
-JAX and PyTorch backends are kept for benchmarking and reference.
+The solver is a C++ pybind11 backend: cppoptlib L-BFGS (`cpp`, default) with an
+optional Ceres backend (`ceres`).
 
 ## Install
 
 ```bash
-pip install og-smlm                  # C++ backend only (default)
+pip install og-smlm                  # C++ backends (cpp + ceres)
 pip install og-smlm[napari]          # + napari plugin
-pip install og-smlm[jax]             # + JAX benchmarking backend
-pip install og-smlm[torch]           # + PyTorch reference backend
 pip install og-smlm[astro]           # + JWST / astronomy helpers (sfw.astro)
 pip install og-smlm[all]             # everything
 ```
@@ -48,7 +46,7 @@ Useful flags:
 --sigma 0.015        # PSF sigma in [0, 1] units; auto-estimated when omitted
 --lambda-scale 1e-4  # regularisation = scale x per-frame noise std
 --max-spikes 160     # max Diracs per frame
---backend cpp        # cpp (default) | ceres | jax | torch
+--backend cpp        # cpp (default) | ceres
 --n-frames 500       # subsample the stack
 ```
 
@@ -212,15 +210,13 @@ make format && make lint
 
 ## Examples
 
-`examples/` contains the end-to-end real-data drivers used during development:
-
-- `smlm_real_data_jax.py` — JAX backend on the EPFL SMLM challenge stack
-- `smlm_real_data_torch.py` — PyTorch backend on the same data
-
-Both expect the `data_smlm/` data directory to be present at the repo root.
+`main.py` is a self-contained quickstart: SFW on one frame of the EPFL SMLM
+benchmark plus a synthetic rectangular-frame demo (no download needed for the
+latter).
 
 `examples/astro/` holds the JWST drivers (require the `astro` extra) — see
-`examples/astro/README.md`.
+`examples/astro/README.md`. `examples/napari_real_data.py` launches the napari
+plugin on a stack.
 
 ## License
 

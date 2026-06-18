@@ -1,14 +1,14 @@
 // CPU implementation of Sliding Frank-Wolfe for SMLM — cppoptlib L-BFGS
 // backend.
 //
-// Design choices that differ from jax_sfw.py (intentionally):
+// Design choices (the codebase previously had a JAX/XLA prototype; these notes
+// record why the C++ path is structured differently):
 //   - Scatter phi only (bilinear + FFT). No NUFFT: that was a workaround for
 //     GPU compute capability < 7.0, irrelevant on CPU.
 //   - Dynamic std::vector for spikes. No pre-allocated max_spikes buffer:
 //     that was an XLA static-shape constraint (lax.while_loop).
-//   - L-BFGS with Hager-Zhang line search (cppoptlib). No lax.scan fixed-iter
-//     loop: that was needed to compile the whole optimiser into one XLA kernel.
-//   - No shard_map parallelism: that was multi-GPU device dispatch.
+//   - L-BFGS with Hager-Zhang line search (cppoptlib). No fixed-iter scan loop:
+//     that was needed to compile the whole optimiser into one XLA kernel.
 //
 // The SFW outer loop, atom merging, and batch driver live in cpp_sfw_common.hpp
 // and are shared with the Ceres backend; this file only supplies the

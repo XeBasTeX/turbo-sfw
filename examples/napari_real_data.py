@@ -11,8 +11,9 @@ import os
 import sys
 from pathlib import Path
 
-# Must precede any import that pulls libomp (numpy / scipy / torch via napari):
-# libomp reads this env var at load time, so setting it later is a no-op.
+# Must precede any import that pulls libomp (numpy / scipy, or Ceres via the
+# C++ extension): libomp reads this env var at load time, so setting it later
+# is a no-op.
 os.environ.setdefault("KMP_DUPLICATE_LIB_OK", "TRUE")
 
 import napari  # noqa: E402

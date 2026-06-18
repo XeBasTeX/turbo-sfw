@@ -1,7 +1,8 @@
 """Shared fixtures and helpers for the SFW test suite.
 
-All synthetic frames are rendered with the JAX scatter+FFT forward model so
-every backend (torch, jax, C++) is compared against the same ground truth.
+All synthetic frames are rendered with the pure-numpy scatter+FFT forward model
+(``sfw.astro.gaussian_forward``), which matches the C++ backend's forward
+operator exactly, so reconstructions are checked against the same ground truth.
 """
 
 from __future__ import annotations
@@ -34,21 +35,21 @@ def make_synth_frame(
 ) -> np.ndarray:
     """Synthetic SMLM frame from a discrete measure.
 
-    Uses the JAX scatter+FFT forward model so every backend sees the same
-    ground truth. ``N`` sets the column (x) axis size; ``Ny`` defaults to
-    ``N`` for backwards-compatible square frames, but can differ to exercise
-    the rectangular code paths. ``noise > 0`` adds zero-mean Gaussian noise
-    from a seeded ``np.random.default_rng``.
+    Uses the pure-numpy scatter+FFT forward model (``astro.gaussian_forward``),
+    which matches the C++ backend exactly. ``N`` sets the column (x) axis size;
+    ``Ny`` defaults to ``N`` for backwards-compatible square frames, but can
+    differ to exercise the rectangular code paths. ``noise > 0`` adds zero-mean
+    Gaussian noise from a seeded ``np.random.default_rng``.
     """
-    from sfw.jax_sfw import _make_phi_scatter
-    import jax.numpy as jnp
+    from sfw.astro import gaussian_forward
 
     Nx = int(N)
     Ny_eff = Nx if Ny is None else int(Ny)
-    phi, _ = _make_phi_scatter(Ny_eff, Nx, gauche, droit, sigma)
-    a = jnp.array(amplitudes, dtype=jnp.float32)
-    x = jnp.array(positions, dtype=jnp.float32)
-    img = np.array(phi(a, x), dtype=dtype)
+    a = np.asarray(amplitudes, dtype=np.float64)
+    x = np.asarray(positions, dtype=np.float64).reshape(-1, 2)
+    img = gaussian_forward(
+        a, x, Ny_eff, Nx, gauche=gauche, droit=droit, sigma=sigma
+    ).astype(dtype)
     if noise > 0.0:
         rng = np.random.default_rng(seed)
         img = img + (noise * rng.standard_normal(img.shape)).astype(dtype)

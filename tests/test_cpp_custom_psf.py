@@ -115,8 +115,8 @@ def test_psf_forward_matches_cpp_custom_psf():
     assert rel < 0.2
 
 
-def test_psf_with_jax_raises():
-    with pytest.raises(NotImplementedError):
+def test_psf_with_unknown_backend_raises():
+    with pytest.raises(ValueError, match="backend"):
         sfw.create_runner(
             64, 64, 0.0, 1.0, 0.03, backend="jax", psf=_gaussian_kernel(11, 2.0)
         )

@@ -1,8 +1,7 @@
 """Tests for the public ``sfw.create_runner`` factory.
 
-This is the documented entrypoint for getting a per-frame runner regardless
-of backend. We exercise all three backends, the unknown-backend error, and
-verify cpp kwarg forwarding.
+This is the documented entrypoint for getting a per-frame runner. We exercise
+the C++ backend round-trip, the unknown-backend error, and cpp kwarg forwarding.
 """
 
 from __future__ import annotations
@@ -20,6 +19,10 @@ REGUL = 5e-4
 
 def _cpp_available():
     return getattr(sfw, "_CPP_AVAILABLE", False)
+
+
+def _ceres_available():
+    return getattr(sfw, "_CERES_AVAILABLE", False)
 
 
 # ── error paths ──────────────────────────────────────────────────────────────
@@ -44,34 +47,15 @@ def test_cpp_runner_recovers_single_spike():
     assert closest_dist(np.array(res.x).reshape(-1, 2), [0.4, 0.6]) < 3.0 / N_ECH
 
 
-def test_jax_runner_recovers_single_spike():
+@pytest.mark.skipif(not _ceres_available(), reason="Ceres backend not built")
+def test_ceres_runner_recovers_single_spike():
     run = sfw.create_runner(
-        N_ECH, N_ECH, GAUCHE, DROIT, SIGMA, backend="jax", max_spikes=10
+        N_ECH, N_ECH, GAUCHE, DROIT, SIGMA, backend="ceres", max_spikes=8
     )
-    import jax.numpy as jnp
-
-    acquis = jnp.asarray(make_synth_frame([[0.4, 0.6]], [1.0]))
+    acquis = make_synth_frame([[0.4, 0.6]], [1.0]).astype(np.float64)
     res = run(acquis, REGUL)
     assert res.n_spikes >= 1
-    assert closest_dist(res.x, [0.4, 0.6]) < 3.0 / N_ECH
-
-
-def test_torch_runner_returns_three_tuple():
-    """Torch backend wraps SFW; verify the contract is forwarded unchanged."""
-    import torch
-
-    from sfw.torch_sfw import Mesure2D
-
-    run = sfw.create_runner(
-        N_ECH, N_ECH, GAUCHE, DROIT, SIGMA, backend="torch", nIter=5
-    )
-    acquis = make_synth_frame([[0.5, 0.5]], [1.0])
-    res = run(torch.from_numpy(acquis), REGUL)
-    assert isinstance(res, tuple) and len(res) == 3
-    m, nrj, max_eta = res
-    assert isinstance(m, Mesure2D)
-    assert isinstance(nrj, torch.Tensor)
-    assert isinstance(max_eta, float)
+    assert closest_dist(np.array(res.x).reshape(-1, 2), [0.4, 0.6]) < 3.0 / N_ECH
 
 
 # ── kwarg forwarding ────────────────────────────────────────────────────────
