@@ -25,14 +25,14 @@ from sfw.runners import FrameResult, run_cpu, run_gpu
 CKPT_DIR = Path("checkpoints")
 
 if __name__ == "__main__":
-    # Run from the repo root so mdpi_smlm/ and reconstructions/ resolve.
+    # Run from the repo root so data_smlm/ and reconstructions/ resolve.
     os.chdir(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
     tic = time.time()
 
     CKPT_DIR.mkdir(exist_ok=True)
 
     # Load and normalise
-    stream = io.imread("mdpi_smlm/real_data_smlm.tif")
+    stream = io.imread("data_smlm/real_data_smlm.tif")
     pile = np.array(stream, dtype="float32")
     pile /= pile.max()
 

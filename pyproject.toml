@@ -28,14 +28,14 @@ dependencies = [
     "pot>=0.9.4",
     "tqdm>=4.66",
     "tifffile>=2024.8",
-    "matplotlib>=3.10.9",
 ]
 
 [project.optional-dependencies]
 jax = ["jax[cpu]>=0.4.35", "optax>=0.2.7"]
 torch = ["torch>=2.4.1", "torchvision", "matplotlib>=3.9"]
 napari = ["napari[all]>=0.5", "magicgui>=0.9", "matplotlib>=3.9"]
-all = ["og-smlm[jax,torch,napari]"]
+astro = ["stpsf>=2.1.0", "astropy>=6", "matplotlib>=3.9"]
+all = ["og-smlm[jax,torch,napari,astro]"]
 dev = [
     "pytest>=9",
     "pytest-qt>=4.4",
@@ -81,7 +81,7 @@ sdist.exclude = [
     "checkpoints/**",
     "reconstructions/**",
     "datasets/**",
-    "mdpi_smlm/**",
+    "data_smlm/**",
     "fig/**",
     "experiments/**",
     "*.png",

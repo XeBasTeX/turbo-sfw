@@ -113,7 +113,7 @@ copy:
 	  --exclude='.claude/' \
 	  --exclude='CLAUDE.md' \
 	  --exclude='datasets/' \
-	  --exclude='mdpi_smlm/' \
+	  --exclude='data_smlm/' \
 	  --exclude='fig/' \
 	  --exclude='experiments/' \
 	  --exclude='reconstructions/' \

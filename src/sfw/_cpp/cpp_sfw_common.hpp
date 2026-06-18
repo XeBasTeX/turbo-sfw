@@ -40,6 +40,7 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <cstdint>
 #include <complex>
 #include <concepts>
 #include <memory>
@@ -253,7 +254,8 @@ template <std::floating_point T> struct FFT2D {
     return out;
   }
 
-  // Complex Ny×(Nx/2+1)  →  real Ny×Nx  (scales 1/(Ny·Nx) total, matches FFTW c2r)
+  // Complex Ny×(Nx/2+1)  →  real Ny×Nx  (scales 1/(Ny·Nx) total, matches FFTW
+  // c2r)
   Mat<T> irfft2(const MatC<T> &X) {
     MatC<T> half(Ny, Mx);
     VC col_cx(Ny);
@@ -285,9 +287,14 @@ template <std::floating_point T> struct FFT2D {
 struct CtxKey {
   int Ny, Nx;
   double gauche, droit, sigma;
-  [[nodiscard]] bool matches(int ny, int nx, double g, double d,
-                             double s) const {
-    return Ny == ny && Nx == nx && gauche == g && droit == d && sigma == s;
+  // 0 for the analytic Gaussian PSF; an FNV-1a hash of the kernel bytes for a
+  // custom PSF, so a custom kernel never collides with the Gaussian entry of
+  // the same (Ny, Nx, gauche, droit, sigma).
+  uint64_t psf_hash;
+  [[nodiscard]] bool matches(int ny, int nx, double g, double d, double s,
+                             uint64_t h) const {
+    return Ny == ny && Nx == nx && gauche == g && droit == d && sigma == s &&
+           psf_hash == h;
   }
 };
 
@@ -296,10 +303,25 @@ template <std::floating_point T> struct CtxCache {
              .Nx = 0,
              .gauche = 0.0,
              .droit = 0.0,
-             .sigma = -1.0}; // sigma = -1 never matches a real call
+             .sigma = -1.0, // sigma = -1 never matches a real call
+             .psf_hash = 0};
   std::unique_ptr<FFT2D<T>> f2d;
   MatC<T> h_f;
 };
+
+// FNV-1a over the raw bytes of a kernel — cheap content id for the cache key.
+template <std::floating_point T> inline uint64_t fnv1a_hash(const Mat<T> &m) {
+  uint64_t h = 1469598103934665603ULL; // FNV offset basis
+  const auto *p = reinterpret_cast<const unsigned char *>(m.data());
+  const size_t n = static_cast<size_t>(m.size()) * sizeof(T);
+  for (size_t i = 0; i < n; i++) {
+    h ^= p[i];
+    h *= 1099511628211ULL; // FNV prime
+  }
+  // Fold in the shape so two same-byte kernels of different shape differ.
+  h ^= (static_cast<uint64_t>(m.rows()) << 32) ^ static_cast<uint64_t>(m.cols());
+  return h | 1ULL; // never 0 (0 is reserved for the Gaussian path)
+}
 
 template <std::floating_point T> inline CtxCache<T> &get_ctx() {
   thread_local CtxCache<T> cache;
@@ -334,6 +356,40 @@ MatC<T> build_psf(int Ny, int Nx, double gauche, double droit, double sigma,
   return f2d.rfft2(h);
 }
 
+// ── Custom PSF (frequency domain) ────────────────────────────────────────────
+//
+// Embed an arbitrary real-space PSF stamp into the (Ny, Nx) grid centred at the
+// origin with wrap-around (the same FFT-shift convention build_psf uses), then
+// normalise to sum 1 and transform.  A sampled Gaussian stamp therefore
+// reproduces build_psf's output, which the equivalence test relies on.
+
+template <std::floating_point T>
+MatC<T> build_psf_from_kernel(int Ny, int Nx, const Mat<T> &kernel,
+                              FFT2D<T> &f2d) {
+  const int kh = static_cast<int>(kernel.rows());
+  const int kw = static_cast<int>(kernel.cols());
+  if (kh > Ny || kw > Nx) {
+    throw std::invalid_argument(
+        "custom PSF kernel is larger than the frame (kh<=Ny, kw<=Nx required)");
+  }
+  const int cy = kh / 2;
+  const int cx = kw / 2;
+  Mat<T> h = Mat<T>::Zero(Ny, Nx);
+  for (int a = 0; a < kh; a++) {
+    const int i = (((a - cy) % Ny) + Ny) % Ny;
+    for (int b = 0; b < kw; b++) {
+      const int j = (((b - cx) % Nx) + Nx) % Nx;
+      h(i, j) += kernel(a, b);
+    }
+  }
+  const T s = h.sum();
+  if (!(s > T(0))) {
+    throw std::invalid_argument("custom PSF kernel sums to zero");
+  }
+  h /= s;
+  return f2d.rfft2(h);
+}
+
 // ── Forward model (non-owning view over FFT2D + PSF + grid) ──────────────────
 // Lives as long as the CtxCache entry it points at; never construct one with
 // raw fields, always obtain it from get_model().
@@ -361,16 +417,41 @@ template <std::floating_point T> struct ForwardModel {
   [[nodiscard]] Mat<T> adj(const Mat<T> &y) const {
     return f2d->irfft2(h_f->array() * f2d->rfft2(y).array());
   }
+
+  // Lower-level transforms, exposed so the hot loss/grad path can work in the
+  // frequency domain (compute the residual spectrum once, reuse it for the
+  // adjoint) instead of round-tripping through real space twice.
+  [[nodiscard]] MatC<T> rfft(const Mat<T> &y) const { return f2d->rfft2(y); }
+  [[nodiscard]] Mat<T> irfft(const MatC<T> &Y) const { return f2d->irfft2(Y); }
 };
 
+// ‖irfft2(R)‖²  computed directly from the half-spectrum R (Ny×(Nx/2+1)) via
+// Parseval, avoiding the inverse transform.  rfft2 here is unnormalised and
+// irfft2 carries 1/(Ny·Nx), so ‖x‖²_spatial = (1/(Ny·Nx))·Σ_full|X|²; the rfft2
+// half-spectrum double-counts every column except 0 and Nx/2 (Hermitian).
+template <std::floating_point T>
+T parseval_sq(const MatC<T> &R, int Ny, int Nx) {
+  const int last = static_cast<int>(R.cols()) - 1; // = Nx/2 (Nx is always even)
+  T full = (T(2) * R.cwiseAbs2().sum()) - R.col(0).cwiseAbs2().sum() -
+           R.col(last).cwiseAbs2().sum();
+  return full / (T(Ny) * T(Nx));
+}
+
+// custom_psf == nullptr → analytic Gaussian of width `sigma`; otherwise the
+// frequency-domain kernel is built from the supplied real-space stamp (sigma is
+// then only a scale hint, e.g. for the merge_dist default).
 template <std::floating_point T>
 ForwardModel<T> get_model(int Ny, int Nx, double gauche, double droit,
-                          double sigma) {
+                          double sigma, const Mat<T> *custom_psf = nullptr) {
   auto &ctx = get_ctx<T>();
-  if (!ctx.key.matches(Ny, Nx, gauche, droit, sigma)) {
+  const uint64_t psf_hash = (custom_psf != nullptr) ? fnv1a_hash<T>(*custom_psf)
+                                                     : 0ULL;
+  if (!ctx.key.matches(Ny, Nx, gauche, droit, sigma, psf_hash)) {
     ctx.f2d = std::make_unique<FFT2D<T>>(Ny, Nx);
-    ctx.h_f = build_psf<T>(Ny, Nx, gauche, droit, sigma, *ctx.f2d);
-    ctx.key = {Ny, Nx, gauche, droit, sigma};
+    ctx.h_f = (custom_psf != nullptr)
+                  ? build_psf_from_kernel<T>(Ny, Nx, *custom_psf, *ctx.f2d)
+                  : build_psf<T>(Ny, Nx, gauche, droit, sigma, *ctx.f2d);
+    ctx.key = {Ny, Nx, gauche, droit, sigma, psf_hash};
   }
   return ForwardModel<T>{Ny, Nx, gauche, droit, ctx.f2d.get(), &ctx.h_f};
 }
@@ -398,8 +479,9 @@ inline BilerpIdx bilerp_idx(double pi, double pj, int Ny, int Nx) {
 // ── Forward / adjoint operators
 // ───────────────────────────────────────────────
 
+// Bilinear scatter of the atoms onto the pixel grid (pre-convolution spike map).
 template <std::floating_point T>
-Mat<T> phi_fwd(const Vec<T> &a, const Mat<T> &x, const ForwardModel<T> &m) {
+Mat<T> scatter_atoms(const Vec<T> &a, const Mat<T> &x, const ForwardModel<T> &m) {
   Mat<T> sp = Mat<T>::Zero(m.Ny, m.Nx);
   const double sc_y = m.pixel_scale_y();
   const double sc_x = m.pixel_scale_x();
@@ -412,9 +494,14 @@ Mat<T> phi_fwd(const Vec<T> &a, const Mat<T> &x, const ForwardModel<T> &m) {
     sp(idx.i0, idx.j0 + 1) += T(ak * (1 - idx.di) * idx.dj);
     sp(idx.i0 + 1, idx.j0 + 1) += T(ak * idx.di * idx.dj);
   }
-  return m.adj(sp);
-  // Note: phi_fwd = adj(scatter) because h_f is real & even, so the PSF
-  // convolution is its own adjoint and we reuse ForwardModel::adj here.
+  return sp;
+}
+
+template <std::floating_point T>
+Mat<T> phi_fwd(const Vec<T> &a, const Mat<T> &x, const ForwardModel<T> &m) {
+  // phi_fwd = adj(scatter): h_f is real & even, so the PSF convolution is its
+  // own adjoint and we reuse ForwardModel::adj here.
+  return m.adj(scatter_atoms(a, x, m));
 }
 
 // ── Bilinear sample + gradient w.r.t. continuous pixel coords
@@ -443,41 +530,60 @@ Bilerp<T> bilerp(const Mat<T> &p, double pi, double pj, int Ny, int Nx) {
 // ── Loss + gradient
 // ───────────────────────────────────────────────────────────
 
+// L1 subgradient: sgn(a) for the BLASSO penalty (l1_abs), else constant 1.
+template <std::floating_point T> inline T l1_subgrad(T ak, bool l1_abs) {
+  if (!l1_abs) {
+    return T(1);
+  }
+  if (ak > T(0)) {
+    return T(1);
+  }
+  if (ak < T(0)) {
+    return T(-1);
+  }
+  return T(0);
+}
+
 // l1_abs=true (default): standard BLASSO penalty lam*|a|. Subgradient sgn(a)
 // has a kink at a=0 which poisons polynomial line-search interpolation.
 // l1_abs=false (diagnostic): plain lam*a (no abs), gradient is constant +lam
 // everywhere. Tests whether the kink is the sole cause of CUBIC/QUADRATIC
 // degeneracy. NOT a valid production setup — cost is unbounded below in a;
 // only the data term keeps amplitudes from running to -inf.
+// Frequency-domain residual path.  `acq_f` = rfft2(acquisition), precomputed
+// once per frame and reused across every inner solve / line-search probe.  The
+// data term is evaluated via Parseval (no inverse transform); the adjoint `p` is
+// only formed when a gradient is requested.  Per evaluation this is 1 rfft2
+// (+ 1 irfft2 when `need_grad`), vs the previous 4 transforms.
 template <std::floating_point T>
-LG<T> loss_grad_a(const Vec<T> &a, const Mat<T> &x, const Mat<T> &acq,
-                  double lam, const ForwardModel<T> &m, bool l1_abs = true) {
+LG<T> loss_grad_a(const Vec<T> &a, const Mat<T> &x, const MatC<T> &acq_f,
+                  double lam, const ForwardModel<T> &m, bool l1_abs = true,
+                  bool need_grad = true) {
   const double sc_y = m.pixel_scale_y();
   const double sc_x = m.pixel_scale_x();
-  Mat<T> res = phi_fwd(a, x, m) - acq;
-  Mat<T> p = m.adj(res);
+  // R_f = rfft2(residual) = h_f·rfft2(scatter) − rfft2(acq).
+  MatC<T> R_f =
+      (m.h_f->array() * m.rfft(scatter_atoms(a, x, m)).array()).matrix() - acq_f;
   T pen = l1_abs ? a.cwiseAbs().sum() : a.sum();
-  T L = (T(0.5) * res.squaredNorm()) + (T(lam) * pen);
-  Vec<T> g((int)a.size());
-  for (int k = 0; k < (int)a.size(); k++) {
-    T dpen;
-    if (l1_abs) {
-      dpen = (a(k) > T(0)) ? T(1) : (a(k) < T(0) ? T(-1) : T(0));
-    } else {
-      dpen = T(1);
+  T L = (T(0.5) * parseval_sq<T>(R_f, m.Ny, m.Nx)) + (T(lam) * pen);
+  Vec<T> g;
+  if (need_grad) {
+    Mat<T> p = m.irfft((m.h_f->array() * R_f.array()).matrix()); // = adj(res)
+    g.resize((int)a.size());
+    for (int k = 0; k < (int)a.size(); k++) {
+      g(k) = bilerp(p, (double(x(k, 0)) - m.gauche) * sc_y,
+                    (double(x(k, 1)) - m.gauche) * sc_x, m.Ny, m.Nx)
+                 .val +
+             (T(lam) * l1_subgrad<T>(a(k), l1_abs));
     }
-    g(k) = bilerp(p, (double(x(k, 0)) - m.gauche) * sc_y,
-                  (double(x(k, 1)) - m.gauche) * sc_x, m.Ny, m.Nx)
-               .val +
-           (T(lam) * dpen);
   }
   return {L, g};
 }
 
 template <std::floating_point T>
-LG<T> loss_grad_joint(const Vec<T> &params, int K, const Mat<T> &acq,
-                      double lam, const ForwardModel<T> &m,
-                      bool l1_abs = true) {
+LG<T> loss_grad_joint(const Vec<T> &params, int K, const MatC<T> &acq_f,
+                      double lam, const ForwardModel<T> &m, bool l1_abs = true,
+                      bool need_grad = true) {
   const double sc_y = m.pixel_scale_y();
   const double sc_x = m.pixel_scale_x();
   Vec<T> a = params.head(K);
@@ -486,23 +592,21 @@ LG<T> loss_grad_joint(const Vec<T> &params, int K, const Mat<T> &acq,
     x(k, 0) = params(K + (2 * k));
     x(k, 1) = params(K + (2 * k) + 1);
   }
-  Mat<T> res = phi_fwd(a, x, m) - acq;
-  Mat<T> p = m.adj(res);
+  MatC<T> R_f =
+      (m.h_f->array() * m.rfft(scatter_atoms(a, x, m)).array()).matrix() - acq_f;
   T pen = l1_abs ? a.cwiseAbs().sum() : a.sum();
-  T L = (T(0.5) * res.squaredNorm()) + (T(lam) * pen);
-  Vec<T> g = Vec<T>::Zero(3 * K);
-  for (int k = 0; k < K; k++) {
-    auto b = bilerp(p, (double(x(k, 0)) - m.gauche) * sc_y,
-                    (double(x(k, 1)) - m.gauche) * sc_x, m.Ny, m.Nx);
-    T dpen;
-    if (l1_abs) {
-      dpen = (a(k) > T(0)) ? T(1) : (a(k) < T(0) ? T(-1) : T(0));
-    } else {
-      dpen = T(1);
+  T L = (T(0.5) * parseval_sq<T>(R_f, m.Ny, m.Nx)) + (T(lam) * pen);
+  Vec<T> g;
+  if (need_grad) {
+    Mat<T> p = m.irfft((m.h_f->array() * R_f.array()).matrix()); // = adj(res)
+    g = Vec<T>::Zero(3 * K);
+    for (int k = 0; k < K; k++) {
+      auto b = bilerp(p, (double(x(k, 0)) - m.gauche) * sc_y,
+                      (double(x(k, 1)) - m.gauche) * sc_x, m.Ny, m.Nx);
+      g(k) = b.val + (T(lam) * l1_subgrad<T>(a(k), l1_abs));
+      g(K + (2 * k)) = a(k) * b.d_pi * T(sc_y);
+      g(K + (2 * k) + 1) = a(k) * b.d_pj * T(sc_x);
     }
-    g(k) = b.val + (T(lam) * dpen);
-    g(K + (2 * k)) = a(k) * b.d_pi * T(sc_y);
-    g(K + (2 * k) + 1) = a(k) * b.d_pj * T(sc_x);
   }
   return {L, g};
 }
@@ -889,8 +993,8 @@ inline void render_splat_batch_raw(const std::vector<SFWResult> &results,
         break;
       }
       const FrameView &v = views[i];
-      render_splat_frame(out + (static_cast<size_t>(i) * slice_stride),
-                         N_out_y, N_out_x, gauche, droit, sigma, v.a, v.x, v.n,
+      render_splat_frame(out + (static_cast<size_t>(i) * slice_stride), N_out_y,
+                         N_out_x, gauche, droit, sigma, v.a, v.x, v.n,
                          radius_sigmas);
     }
   };

@@ -31,6 +31,7 @@
 #include <cctype>
 #include <cstdint>
 #include <cstring>
+#include <optional>
 #include <string>
 #include <type_traits>
 #include <vector>
@@ -84,12 +85,13 @@ template <typename T> struct ConvexProblem : CppOptBase<T, ConvexProblem<T>> {
   using VectorType = Base::VectorType;
 
   const Mat<T> *x_ptr;
-  const Mat<T> *acq_ptr;
+  const MatC<T> *acq_f_ptr; // rfft2(acquisition), precomputed once per frame
   double lam;
   const ForwardModel<T> *model_ptr;
 
   T operator()(const VectorType &a_vec, VectorType *grad = nullptr) const {
-    auto [L, g] = loss_grad_a<T>(a_vec, *x_ptr, *acq_ptr, lam, *model_ptr);
+    auto [L, g] = loss_grad_a<T>(a_vec, *x_ptr, *acq_f_ptr, lam, *model_ptr,
+                                 true, grad != nullptr);
     if (grad) {
       *grad = g;
     }
@@ -102,12 +104,13 @@ template <typename T> struct JointProblem : CppOptBase<T, JointProblem<T>> {
   using VectorType = Base::VectorType;
 
   int K;
-  const Mat<T> *acq_ptr;
+  const MatC<T> *acq_f_ptr; // rfft2(acquisition), precomputed once per frame
   double lam;
   const ForwardModel<T> *model_ptr;
 
   T operator()(const VectorType &params, VectorType *grad = nullptr) const {
-    auto [L, g] = loss_grad_joint<T>(params, K, *acq_ptr, lam, *model_ptr);
+    auto [L, g] = loss_grad_joint<T>(params, K, *acq_f_ptr, lam, *model_ptr,
+                                     true, grad != nullptr);
     if (grad) {
       *grad = g;
     }
@@ -142,8 +145,12 @@ template <template <class, int> class LS, typename T>
 SFWResult run_sfw_cppoptlib_impl(const Mat<T> &acq, int Ny, int Nx, int nIter,
                                  double regul, double gauche, double droit,
                                  double sigma, int lbfgs_maxiter, double tol,
-                                 double merge_dist) {
-  ForwardModel<T> model = get_model<T>(Ny, Nx, gauche, droit, sigma);
+                                 double merge_dist,
+                                 const Mat<T> *custom_psf = nullptr) {
+  ForwardModel<T> model =
+      get_model<T>(Ny, Nx, gauche, droit, sigma, custom_psf);
+  // rfft2(acquisition) once per frame — reused by every inner-solve evaluation.
+  const MatC<T> acq_f = model.rfft(acq);
 
   auto solve_convex = [&](Vec<T> &a, const Mat<T> &x) {
     if (lbfgs_maxiter <= 0) {
@@ -151,7 +158,7 @@ SFWResult run_sfw_cppoptlib_impl(const Mat<T> &acq, int Ny, int Nx, int nIter,
     }
     ConvexProblem<T> prob;
     prob.x_ptr = &x;
-    prob.acq_ptr = &acq;
+    prob.acq_f_ptr = &acq_f;
     prob.lam = regul;
     prob.model_ptr = &model;
     cppoptlib::solver::Lbfgs<ConvexProblem<T>, 10, LS> solver(
@@ -166,7 +173,7 @@ SFWResult run_sfw_cppoptlib_impl(const Mat<T> &acq, int Ny, int Nx, int nIter,
     }
     JointProblem<T> prob;
     prob.K = K;
-    prob.acq_ptr = &acq;
+    prob.acq_f_ptr = &acq_f;
     prob.lam = regul;
     prob.model_ptr = &model;
     cppoptlib::solver::Lbfgs<JointProblem<T>, 10, LS> solver(
@@ -183,16 +190,18 @@ template <typename T>
 SFWResult run_sfw_cppoptlib(const Mat<T> &acq, int Ny, int Nx, int nIter,
                             double regul, double gauche, double droit,
                             double sigma, int lbfgs_maxiter, double tol,
-                            double merge_dist, LineSearchKind ls) {
+                            double merge_dist, LineSearchKind ls,
+                            const Mat<T> *custom_psf = nullptr) {
   switch (ls) {
   case LineSearchKind::MoreThuente:
     return run_sfw_cppoptlib_impl<cppoptlib::solver::linesearch::MoreThuente,
                                   T>(acq, Ny, Nx, nIter, regul, gauche, droit,
-                                     sigma, lbfgs_maxiter, tol, merge_dist);
+                                     sigma, lbfgs_maxiter, tol, merge_dist,
+                                     custom_psf);
   case LineSearchKind::HagerZhang:
     return run_sfw_cppoptlib_impl<cppoptlib::solver::linesearch::HagerZhang, T>(
         acq, Ny, Nx, nIter, regul, gauche, droit, sigma, lbfgs_maxiter, tol,
-        merge_dist);
+        merge_dist, custom_psf);
   }
   // unreachable; silences -Wreturn-type on compilers that don't see the
   // enum as exhaustive.
@@ -201,11 +210,32 @@ SFWResult run_sfw_cppoptlib(const Mat<T> &acq, int Ny, int Nx, int nIter,
 
 // ── Single-frame numpy wrapper ───────────────────────────────────────────────
 
+// Convert an optional PSF stamp (numpy, any 2-D float) to a Mat<T>.  Returns
+// std::nullopt when `psf_obj` is None.
+template <typename T>
+std::optional<Mat<T>> psf_to_mat(const py::object &psf_obj) {
+  if (psf_obj.is_none()) {
+    return std::nullopt;
+  }
+  auto arr = py::cast<py::array_t<T, py::array::c_style | py::array::forcecast>>(
+      psf_obj);
+  auto buf = arr.request();
+  if (buf.ndim != 2) {
+    throw std::invalid_argument("psf must be a 2D array");
+  }
+  using RMat =
+      Eigen::Matrix<T, Eigen::Dynamic, Eigen::Dynamic, Eigen::RowMajor>;
+  int kh = static_cast<int>(buf.shape[0]);
+  int kw = static_cast<int>(buf.shape[1]);
+  return Mat<T>(Eigen::Map<const RMat>(static_cast<const T *>(buf.ptr), kh, kw));
+}
+
 template <typename T>
 SFWResult run_sfw_impl(py::array_t<T> acquis_np, double regul, int nIter,
                        double gauche, double droit, double sigma,
                        int lbfgs_maxiter, double tol, double merge_dist,
-                       LineSearchKind ls) {
+                       LineSearchKind ls,
+                       const Mat<T> *custom_psf = nullptr) {
   auto buf = acquis_np.request();
   if (buf.ndim != 2) {
     throw std::invalid_argument("acquis must be a 2D array");
@@ -222,7 +252,7 @@ SFWResult run_sfw_impl(py::array_t<T> acquis_np, double regul, int nIter,
 
   py::gil_scoped_release release;
   return run_sfw_cppoptlib<T>(acq, Ny, Nx, nIter, regul, gauche, droit, sigma,
-                              lbfgs_maxiter, tol, merge_dist, ls);
+                              lbfgs_maxiter, tol, merge_dist, ls, custom_psf);
 }
 
 // ── Parallel batch (std::thread, float64 only) ───────────────────────────────
@@ -232,9 +262,11 @@ run_sfw_batch(py::array_t<double> batch_np, py::array_t<double> reguls_np,
               int nIter, double gauche, double droit, double sigma,
               int lbfgs_maxiter,
               int /* lbfgs_memory — fixed at compile time (m=10) */, double tol,
-              double merge_dist, int n_threads,
-              const std::string &line_search) {
+              double merge_dist, int n_threads, const std::string &line_search,
+              const py::object &psf) {
   const LineSearchKind ls = parse_line_search(line_search);
+  auto psf_mat = psf_to_mat<double>(psf); // one shared PSF for the batch
+  const Mat<double> *psf_ptr = psf_mat ? &*psf_mat : nullptr;
   auto bbuf = batch_np.request();
   if (bbuf.ndim != 3) {
     throw std::invalid_argument("batch must be 3-D (n_frames, Ny, Nx)");
@@ -270,7 +302,7 @@ run_sfw_batch(py::array_t<double> batch_np, py::array_t<double> reguls_np,
       frames, reguls, n_threads, [&](const Mat<double> &acq, double regul) {
         return run_sfw_cppoptlib<double>(acq, Ny, Nx, nIter, regul, gauche,
                                          droit, sigma, lbfgs_maxiter, tol,
-                                         merge_dist, ls);
+                                         merge_dist, ls, psf_ptr);
       });
 }
 
@@ -280,17 +312,19 @@ SFWResult run_sfw(py::object acquis_obj, double regul, int nIter, double gauche,
                   double droit, double sigma, int lbfgs_maxiter,
                   int /* lbfgs_memory — fixed at compile time (m=10) */,
                   double tol, double merge_dist, const std::string &dtype,
-                  const std::string &line_search) {
+                  const std::string &line_search, const py::object &psf) {
   const LineSearchKind ls = parse_line_search(line_search);
   if (dtype == "float64" || dtype == "f64" || dtype == "double") {
-    return run_sfw_impl<double>(py::cast<py::array_t<double>>(acquis_obj),
-                                regul, nIter, gauche, droit, sigma,
-                                lbfgs_maxiter, tol, merge_dist, ls);
+    auto k = psf_to_mat<double>(psf);
+    return run_sfw_impl<double>(py::cast<py::array_t<double>>(acquis_obj), regul,
+                                nIter, gauche, droit, sigma, lbfgs_maxiter, tol,
+                                merge_dist, ls, k ? &*k : nullptr);
   }
   if (dtype == "float32" || dtype == "f32" || dtype == "float") {
+    auto k = psf_to_mat<float>(psf);
     return run_sfw_impl<float>(py::cast<py::array_t<float>>(acquis_obj), regul,
                                nIter, gauche, droit, sigma, lbfgs_maxiter, tol,
-                               merge_dist, ls);
+                               merge_dist, ls, k ? &*k : nullptr);
   }
   throw std::invalid_argument("dtype must be 'float32' or 'float64'");
 }
@@ -427,7 +461,7 @@ PYBIND11_MODULE(_cpp_sfw, m) {
       py::arg("sigma") = 0.02, py::arg("lbfgs_maxiter") = 50,
       py::arg("lbfgs_memory") = 10, py::arg("tol") = 1e-10,
       py::arg("merge_dist") = -1.0, py::arg("dtype") = "float64",
-      py::arg("line_search") = "MORE_THUENTE",
+      py::arg("line_search") = "MORE_THUENTE", py::arg("psf") = py::none(),
       "Run Sliding Frank-Wolfe on a single 2D frame.\n\n"
       "acquis        : (Ny, Nx) numpy array (float32 or float64); Ny and Nx\n"
       "                must both be even, rectangular frames are supported\n"
@@ -451,9 +485,14 @@ PYBIND11_MODULE(_cpp_sfw, m) {
       "line_search   : 'MORE_THUENTE' (default, ~8x faster on smooth SMLM "
       "objectives)\n"
       "                or 'HAGER_ZHANG' (more robust to the L1 kink at "
-      "a=0).\n\n"
+      "a=0).\n"
+      "psf           : optional (kh, kw) PSF stamp (kh<=Ny, kw<=Nx). When given,\n"
+      "                the forward model convolves with this kernel instead of\n"
+      "                the analytic Gaussian; `sigma` then only sets the\n"
+      "                merge_dist default. The stamp is embedded centred + sum-\n"
+      "                normalised. Its pixel scale must match the acquisition.\n\n"
       "FFT plans (FFTW_MEASURE) and the PSF are cached per-thread per unique\n"
-      "(Ny, Nx, gauche, droit, sigma, dtype). SFWResult fields are always\n"
+      "(Ny, Nx, gauche, droit, sigma, psf, dtype). SFWResult fields are always\n"
       "float64. SFWResult.runtime excludes plan/PSF setup time.");
 
   m.def(
@@ -495,7 +534,7 @@ PYBIND11_MODULE(_cpp_sfw, m) {
         py::arg("sigma") = 0.02, py::arg("lbfgs_maxiter") = 50,
         py::arg("lbfgs_memory") = 10, py::arg("tol") = 1e-10,
         py::arg("merge_dist") = -1.0, py::arg("n_threads") = 0,
-        py::arg("line_search") = "MORE_THUENTE",
+        py::arg("line_search") = "MORE_THUENTE", py::arg("psf") = py::none(),
         "Run SFW on a batch of frames in parallel using std::thread.\n\n"
         "batch         : (n_frames, Ny, Nx) float64 numpy array; Ny, Nx must\n"
         "                both be even and may differ\n"

@@ -24,19 +24,21 @@ Install matrix
 - ``pip install og-smlm[jax]``      → + JAX benchmarking backend
 - ``pip install og-smlm[torch]``    → + PyTorch reference backend, rendering
 - ``pip install og-smlm[napari]``   → + napari plugin
+- ``pip install og-smlm[astro]``    → + JWST/astronomy helpers (sfw.astro)
 - ``pip install og-smlm[all]``      → everything
 
 Utilities (always available):
     BackgroundEstimate, estimate_background
     estimate_psf_sigma, check_sigma
     render  (matplotlib-based rendering of measures)
+    astro   (JWST/astronomy FITS + PSF helpers; stpsf via the `astro` extra)
 """
 
 from __future__ import annotations
 
 import importlib.util
 
-from sfw import render
+from sfw import astro, render
 from sfw.background import BackgroundEstimate, estimate_background
 from sfw.psf import check_sigma, estimate_psf_sigma
 
@@ -59,6 +61,7 @@ def create_runner(
     droit: float,
     sigma: float,
     backend: str = "cpp",
+    psf=None,
     **kwargs,
 ):
     """Return a per-frame SFW callable for the chosen backend.
@@ -69,6 +72,11 @@ def create_runner(
         square frames.  The cpp/ceres and JAX backends support rectangular
         frames; the torch backend assumes square.
     backend : ``'cpp'`` (default), ``'ceres'``, ``'jax'``, or ``'torch'``
+    psf : optional ``(kh, kw)`` PSF stamp (numpy array). When given, the forward
+        model convolves with this kernel instead of the analytic Gaussian, and
+        ``sigma`` only sets the ``merge_dist`` default. **C++ only** (``cpp`` /
+        ``ceres``); passing it with ``jax`` / ``torch`` raises NotImplementedError.
+        The stamp's pixel scale must match the acquisition.
     **kwargs :
         cpp/ceres — forwarded to ``run_sfw`` (e.g. ``max_spikes``)
         JAX   — forwarded to ``make_sfw_static`` (e.g. ``max_spikes``, ``lbfgs_maxiter``)
@@ -79,6 +87,12 @@ def create_runner(
     run : callable
         ``run(acquis, regul) -> SFWResult``
     """
+    if psf is not None and backend not in ("cpp", "ceres"):
+        raise NotImplementedError(
+            f"custom psf= is only supported by the C++ backends ('cpp', 'ceres'),"
+            f" not {backend!r}. Fit an effective Gaussian sigma instead "
+            "(see sfw.astro.fit_gaussian_sigma)."
+        )
     if backend in ("cpp", "ceres"):
         if backend == "ceres":
             if not _CERES_AVAILABLE:
@@ -101,6 +115,10 @@ def create_runner(
         cpp_kwargs.setdefault("gauche", gauche)
         cpp_kwargs.setdefault("droit", droit)
         cpp_kwargs.setdefault("sigma", sigma)
+        if psf is not None:
+            import numpy as _np
+
+            cpp_kwargs["psf"] = _np.ascontiguousarray(psf, dtype=_np.float64)
 
         def _run(acquis, regul):
             return _ext.run_sfw(acquis, regul, max_spikes, **cpp_kwargs)
@@ -138,7 +156,9 @@ def create_runner(
 
         return _run
 
-    raise ValueError(f"backend must be 'cpp', 'ceres', 'jax', or 'torch', got {backend!r}")
+    raise ValueError(
+        f"backend must be 'cpp', 'ceres', 'jax', or 'torch', got {backend!r}"
+    )
 
 
 # name -> (module path, requires torch?, requires jax?). `run_jax` lives in
@@ -197,6 +217,7 @@ __all__ = [
     "estimate_psf_sigma",
     "check_sigma",
     "render",
+    "astro",
     # Runners
     "FrameResult",
     "run_cpu",

@@ -143,7 +143,7 @@ Energy agreement between the two backends: relative diff 1.75 × 10⁻⁴ (diffe
 ### Dataset
 
 ```
-mdpi_smlm/real_data_smlm.tif  —  501 frames, 128×128 px, uint16
+data_smlm/real_data_smlm.tif  —  501 frames, 128×128 px, uint16
 Normalised to [0, 1]; background subtracted per frame via photutils.Background2D
 ```
 
@@ -223,7 +223,7 @@ KMP_DUPLICATE_LIB_OK=TRUE uv run python experiments/benchmark_compare_all.py
 # cppoptlib vs Ceres head-to-head
 KMP_DUPLICATE_LIB_OK=TRUE uv run python experiments/benchmark/bench_ceres_vs_cppoptlib.py
 
-# Real SMLM data (requires mdpi_smlm/real_data_smlm.tif); default N_STACK=50
+# Real SMLM data (requires data_smlm/real_data_smlm.tif); default N_STACK=50
 KMP_DUPLICATE_LIB_OK=TRUE uv run python experiments/benchmark/bench_smlm_real.py
 ```
 
@@ -253,7 +253,7 @@ bash build_cpp_sfw_ceres.sh    # Eigen + Ceres
 
 ## 8. Single-frame 4-backend snapshot
 
-Frame 0 of `mdpi_smlm/real_data_smlm.tif` (128×128, σ≈0.0117), `max_spikes=130`,
+Frame 0 of `data_smlm/real_data_smlm.tif` (128×128, σ≈0.0117), `max_spikes=130`,
 `lbfgs_maxiter=20`, `lbfgs_memory=10`, `tol=1e-10`, λ ≈ 3.84e-6 (background-driven).
 Each backend was run in its own Python subprocess to sidestep the torch+ceres
 libomp clash on macOS (see `src/sfw/__init__.py` for the lazy-import strategy).

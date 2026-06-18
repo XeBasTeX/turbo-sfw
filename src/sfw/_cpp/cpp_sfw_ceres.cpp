@@ -15,7 +15,7 @@
 //   defaults
 //       (1e-6, 1e-8, 1e-10). Earlier code disabled the first two on the theory
 //       that L1 kinks could trigger spurious early termination, but a 5-frame
-//       sweep on mdpi_smlm/real_data_smlm.tif (bench_ceres_realframe.py) shows
+//       sweep on data_smlm/real_data_smlm.tif (bench_ceres_realframe.py) shows
 //       the kink is not actually hit at the iterates SFW visits — see comment
 //       on line_search_interpolation_type below.
 //   use_approximate_eigenvalue_bfgs_scaling = false (Ceres default) — correct:
@@ -36,11 +36,31 @@
 #include <pybind11/stl.h>
 
 #include <memory>
+#include <optional>
 
 namespace py = pybind11;
 
 // Use double everywhere (Ceres GradientProblem is double-only).
 using T = double;
+
+// Convert an optional PSF stamp (numpy, any 2-D float) to a Mat<T>; nullopt for
+// None.  Mirrors the helper in cpp_sfw.cpp (separate translation unit).
+inline std::optional<Mat<T>> psf_to_mat(const py::object &psf_obj) {
+  if (psf_obj.is_none()) {
+    return std::nullopt;
+  }
+  auto arr = py::cast<py::array_t<T, py::array::c_style | py::array::forcecast>>(
+      psf_obj);
+  auto buf = arr.request();
+  if (buf.ndim != 2) {
+    throw std::invalid_argument("psf must be a 2D array");
+  }
+  using RMat =
+      Eigen::Matrix<T, Eigen::Dynamic, Eigen::Dynamic, Eigen::RowMajor>;
+  int kh = static_cast<int>(buf.shape[0]);
+  int kw = static_cast<int>(buf.shape[1]);
+  return Mat<T>(Eigen::Map<const RMat>(static_cast<const T *>(buf.ptr), kh, kw));
+}
 
 // ── Ceres FirstOrderFunction wrappers ────────────────────────────────────────
 // Raw pointers are valid for the duration of ceres::Solve() — they all point
@@ -50,7 +70,7 @@ using T = double;
 
 struct ConvexFunction : public ceres::FirstOrderFunction {
   const Mat<T> *x_ptr;
-  const Mat<T> *acq_ptr;
+  const MatC<T> *acq_f_ptr; // rfft2(acquisition), precomputed once per frame
   double lam;
   const ForwardModel<T> *model_ptr;
   int K;
@@ -61,7 +81,8 @@ struct ConvexFunction : public ceres::FirstOrderFunction {
   bool Evaluate(const double *parameters, double *cost,
                 double *gradient) const override {
     Eigen::Map<const Vec<T>> a(parameters, K);
-    auto [L, g] = loss_grad_a<T>(a, *x_ptr, *acq_ptr, lam, *model_ptr, l1_abs);
+    auto [L, g] = loss_grad_a<T>(a, *x_ptr, *acq_f_ptr, lam, *model_ptr, l1_abs,
+                                 gradient != nullptr);
     *cost = L;
     if (gradient != nullptr) {
       Eigen::Map<Vec<T>>(gradient, K) = g;
@@ -72,7 +93,7 @@ struct ConvexFunction : public ceres::FirstOrderFunction {
 
 struct JointFunction : public ceres::FirstOrderFunction {
   int K;
-  const Mat<T> *acq_ptr;
+  const MatC<T> *acq_f_ptr; // rfft2(acquisition), precomputed once per frame
   double lam;
   const ForwardModel<T> *model_ptr;
   bool l1_abs;
@@ -82,8 +103,8 @@ struct JointFunction : public ceres::FirstOrderFunction {
   bool Evaluate(const double *parameters, double *cost,
                 double *gradient) const override {
     Eigen::Map<const Vec<T>> params(parameters, 3 * K);
-    auto [L, g] =
-        loss_grad_joint<T>(params, K, *acq_ptr, lam, *model_ptr, l1_abs);
+    auto [L, g] = loss_grad_joint<T>(params, K, *acq_f_ptr, lam, *model_ptr,
+                                     l1_abs, gradient != nullptr);
     *cost = L;
     if (gradient != nullptr) {
       Eigen::Map<Vec<T>>(gradient, 3 * K) = g;
@@ -136,9 +157,12 @@ SFWResult run_sfw_ceres(const Mat<T> &acq, int Ny, int Nx, int nIter,
                         double regul, double gauche, double droit, double sigma,
                         int lbfgs_maxiter, int lbfgs_memory, double tol,
                         double merge_dist,
-                        ceres::LineSearchInterpolationType interp,
-                        bool l1_abs) {
-  ForwardModel<T> model = get_model<T>(Ny, Nx, gauche, droit, sigma);
+                        ceres::LineSearchInterpolationType interp, bool l1_abs,
+                        const Mat<T> *custom_psf = nullptr) {
+  ForwardModel<T> model =
+      get_model<T>(Ny, Nx, gauche, droit, sigma, custom_psf);
+  // rfft2(acquisition) once per frame — reused by every inner-solve evaluation.
+  const MatC<T> acq_f = model.rfft(acq);
   const auto solver_opts =
       make_ceres_options(lbfgs_maxiter, lbfgs_memory, interp);
 
@@ -148,7 +172,7 @@ SFWResult run_sfw_ceres(const Mat<T> &acq, int Ny, int Nx, int nIter,
     }
     auto fn = std::make_unique<ConvexFunction>();
     fn->x_ptr = &x;
-    fn->acq_ptr = &acq;
+    fn->acq_f_ptr = &acq_f;
     fn->lam = regul;
     fn->model_ptr = &model;
     fn->K = (int)a.size();
@@ -164,7 +188,7 @@ SFWResult run_sfw_ceres(const Mat<T> &acq, int Ny, int Nx, int nIter,
     }
     auto fn = std::make_unique<JointFunction>();
     fn->K = K;
-    fn->acq_ptr = &acq;
+    fn->acq_f_ptr = &acq_f;
     fn->lam = regul;
     fn->model_ptr = &model;
     fn->l1_abs = l1_abs;
@@ -184,7 +208,7 @@ SFWResult run_sfw_impl(py::array_t<double> acquis_np, double regul, int nIter,
                        int lbfgs_maxiter, int lbfgs_memory, double tol,
                        double merge_dist,
                        const std::string &line_search_interpolation,
-                       bool l1_abs) {
+                       bool l1_abs, const Mat<T> *custom_psf = nullptr) {
   auto buf = acquis_np.request();
   if (buf.ndim != 2) {
     throw std::invalid_argument("acquis must be 2D");
@@ -205,7 +229,7 @@ SFWResult run_sfw_impl(py::array_t<double> acquis_np, double regul, int nIter,
   py::gil_scoped_release release;
   return run_sfw_ceres(acq, Ny, Nx, nIter, regul, gauche, droit, sigma,
                        lbfgs_maxiter, lbfgs_memory, tol, merge_dist, interp,
-                       l1_abs);
+                       l1_abs, custom_psf);
 }
 
 // ── Parallel batch (std::thread, float64 only) ───────────────────────────────
@@ -215,7 +239,10 @@ run_sfw_batch(py::array_t<double> batch_np, py::array_t<double> reguls_np,
               int nIter, double gauche, double droit, double sigma,
               int lbfgs_maxiter, int lbfgs_memory, double tol,
               double merge_dist, int n_threads,
-              const std::string &line_search_interpolation, bool l1_abs) {
+              const std::string &line_search_interpolation, bool l1_abs,
+              const py::object &psf) {
+  auto psf_mat = psf_to_mat(psf); // one shared PSF for the batch
+  const Mat<T> *psf_ptr = psf_mat ? &*psf_mat : nullptr;
   auto bbuf = batch_np.request();
   if (bbuf.ndim != 3) {
     throw std::invalid_argument("batch must be 3-D (n_frames, Ny, Nx)");
@@ -253,7 +280,7 @@ run_sfw_batch(py::array_t<double> batch_np, py::array_t<double> reguls_np,
       frames, reguls, n_threads, [&](const Mat<T> &acq, double regul) {
         return run_sfw_ceres(acq, Ny, Nx, nIter, regul, gauche, droit, sigma,
                              lbfgs_maxiter, lbfgs_memory, tol, merge_dist,
-                             interp, l1_abs);
+                             interp, l1_abs, psf_ptr);
       });
 }
 
@@ -297,14 +324,17 @@ SFWResult run_sfw(py::object acquis_obj, double regul, int nIter, double gauche,
                   double droit, double sigma, int lbfgs_maxiter,
                   int lbfgs_memory, double tol, double merge_dist,
                   const std::string &dtype,
-                  const std::string &line_search_interpolation, bool l1_abs) {
+                  const std::string &line_search_interpolation, bool l1_abs,
+                  const py::object &psf) {
   if (dtype != "float64" && dtype != "f64" && dtype != "double") {
     throw std::invalid_argument("_cpp_sfw_ceres only supports float64 (Ceres "
                                 "GradientProblem is double-only)");
   }
+  auto k = psf_to_mat(psf);
   return run_sfw_impl(py::cast<py::array_t<double>>(acquis_obj), regul, nIter,
                       gauche, droit, sigma, lbfgs_maxiter, lbfgs_memory, tol,
-                      merge_dist, line_search_interpolation, l1_abs);
+                      merge_dist, line_search_interpolation, l1_abs,
+                      k ? &*k : nullptr);
 }
 
 // ── pybind11 module ──────────────────────────────────────────────────────────
@@ -336,6 +366,7 @@ PYBIND11_MODULE(_cpp_sfw_ceres, m) {
       py::arg("lbfgs_memory") = 10, py::arg("tol") = 1e-5,
       py::arg("merge_dist") = -1.0, py::arg("dtype") = "float64",
       py::arg("line_search_interpolation") = "CUBIC", py::arg("l1_abs") = true,
+      py::arg("psf") = py::none(),
       "Run SFW (Eigen + Ceres L-BFGS) on a single 2D frame.\n\n"
       "Only float64 is supported; passing dtype='float32' raises ValueError.\n"
       "Interface is otherwise identical to _cpp_sfw.run_sfw.\n\n"
@@ -358,6 +389,7 @@ PYBIND11_MODULE(_cpp_sfw_ceres, m) {
       py::arg("lbfgs_memory") = 10, py::arg("tol") = 1e-5,
       py::arg("merge_dist") = -1.0, py::arg("n_threads") = 0,
       py::arg("line_search_interpolation") = "CUBIC", py::arg("l1_abs") = true,
+      py::arg("psf") = py::none(),
       "Run SFW (Ceres L-BFGS) on a batch of frames in parallel using "
       "std::thread.\n\n"
       "batch    : (n_frames, Ny, Nx) float64 numpy array; Ny, Nx must both be\n"

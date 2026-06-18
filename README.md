@@ -3,163 +3,38 @@
 Off-the-grid sparse reconstruction for Single Molecule Localization Microscopy
 (SMLM). The [Sliding Frank-Wolfe (SFW)](https://hal.science/hal-02361722)
 algorithm recovers discrete Radon measures — positions and amplitudes of
-fluorescent molecules — directly from blurry image stacks, without committing
-to a pixel grid.
+fluorescent molecules — from blurry image stacks, without committing to a
+pixel grid.
 
-The fast path is a C++ pybind11 backend (cppoptlib L-BFGS). An optional
-[Ceres Solver](http://ceres-solver.org) backend is also available.
-JAX and PyTorch backends exist for benchmarking and reference.
+Three faces:
+
+- **Python library** — `import sfw` for scripting and notebooks
+- **CLI** — `sfw-reconstruct stack.tif --output out.npz` for headless / HPC runs
+- **napari plugin** — interactive reconstruction in the napari viewer
+
+The fast path is a C++ pybind11 backend (cppoptlib L-BFGS, optional Ceres).
+JAX and PyTorch backends are kept for benchmarking and reference.
 
 ## Install
 
-### macOS (Apple Silicon) — recommended
-
-Pre-built wheels include both the `cpp` and `ceres` backends:
-
 ```bash
-pip install og-smlm
+pip install og-smlm                  # C++ backend only (default)
+pip install og-smlm[napari]          # + napari plugin
+pip install og-smlm[jax]             # + JAX benchmarking backend
+pip install og-smlm[torch]           # + PyTorch reference backend
+pip install og-smlm[astro]           # + JWST / astronomy helpers (sfw.astro)
+pip install og-smlm[all]             # everything
 ```
 
-No additional system libraries required.
-
-### Linux (x86_64)
-
-Pre-built wheels include the `cpp` backend only (Ceres requires a from-source
-build, see below):
-
-```bash
-pip install og-smlm
-```
-
-### Optional extras
-
-```bash
-pip install og-smlm[jax]    # JAX benchmarking backend (CPU or GPU)
-pip install og-smlm[torch]  # PyTorch reference backend
-pip install og-smlm[all]    # everything
-```
-
-### Building from source
-
-You need a C++20 compiler (GCC 12+, Clang 14+, Apple Clang 15+) and Eigen.
-FFTW (accelerates the forward operator) and Ceres Solver (enables
-`backend="ceres"`) are optional but recommended:
-
-```bash
-# macOS:
-brew install eigen ceres-solver fftw
-
-# Debian/Ubuntu:
-sudo apt install libeigen3-dev libceres-dev libfftw3-dev
-
-pip install og-smlm
-```
-
-Eigen is auto-fetched via CMake if not found on the system.
+Pre-built wheels are published for Linux (x86_64) and macOS (arm64) on Python
+3.12 and 3.13. The Linux wheels ship with the cppoptlib backend only —
+Ceres-Solver is not in the manylinux base image, so `backend="ceres"` requires
+a from-source build there (`apt install libceres-dev` then
+`pip install --no-binary og-smlm og-smlm`). macOS wheels include both
+backends. On other platforms `pip` will build from source — you'll need
+a C++20 compiler and Eigen (Ceres optional). See [Building from source](#building-from-source).
 
 ## Quick start
-
-### Python
-
-```python
-import numpy as np
-import sfw
-from sfw import render
-
-# Load your frame: a 2D float64 array, background-subtracted.
-# Values should be in [0, 1] or a consistent intensity scale.
-frame = ...  # shape (Ny, Nx)
-
-# Build a per-frame solver.
-# gauche/droit are the physical bounds of the domain (typically 0.0/1.0).
-# sigma is the PSF standard deviation in the same normalized units.
-run = sfw.create_runner(
-    Ny=256, Nx=256,
-    gauche=0.0, droit=1.0,
-    sigma=0.015,        # ~1.5 % of the field width; auto-estimate with estimate_psf_sigma()
-    backend="cpp",      # "cpp" (default) | "ceres" | "jax" | "torch"
-)
-
-# Run reconstruction on one frame.
-# regul is the regularization parameter λ — larger = fewer, sparser detections.
-result = run(frame, regul=1e-3)
-
-# result fields:
-#   n_spikes  — number of detected molecules
-#   a         — list[float], amplitudes (length n_spikes)
-#   x         — list[float], flattened positions, row-major (length n_spikes * 2)
-#   max_eta   — dual certificate value; < 1.0 means the algorithm converged cleanly
-#   runtime   — wall time in seconds
-
-positions = np.array(result.x).reshape(result.n_spikes, 2)  # shape (n_spikes, 2)
-amplitudes = np.array(result.a)                              # shape (n_spikes,)
-
-# Render as a super-resolved image (dense Gaussian splatting).
-# N is the output image side (pixels); sigma is the rendering PSF width.
-img = render.gaussian_image(amplitudes, positions, N=1024, sigma=0.005)
-```
-
-### PSF estimation
-
-If you don't know sigma, estimate it from the data:
-
-```python
-from sfw import estimate_psf_sigma, check_sigma
-
-# estimate_psf_sigma takes a list of frames and returns sigma in pixels.
-# Divide by the number of pixels per side to convert to normalized [0, 1] units.
-sigma_px = estimate_psf_sigma(frames_list, n_frames=20)  # e.g. 2.1 px
-sigma = sigma_px / Nx                                    # normalized
-
-check_sigma(sigma, Nx)  # prints assumed / physical sigma for a sanity check
-```
-
-### Background estimation
-
-The algorithm expects a background-subtracted frame. Use the built-in estimator:
-
-```python
-from sfw import estimate_background
-
-bg = estimate_background(frame_raw)
-frame = frame_raw - bg.level        # background-subtracted
-regul = 1e-4 * bg.noise_std        # scale λ to per-frame noise
-```
-
-### Multi-frame stack
-
-```python
-import tifffile
-import sfw
-from sfw import estimate_background, render
-import numpy as np
-
-stack = tifffile.imread("stack.tif").astype(np.float64)
-stack /= stack.max()
-
-run = sfw.create_runner(Ny=stack.shape[1], Nx=stack.shape[2],
-                        gauche=0.0, droit=1.0, sigma=0.015)
-
-all_a, all_x = [], []
-for frame in stack:
-    bg = estimate_background(frame)
-    result = run(frame - bg.level, regul=1e-4 * bg.noise_std)
-    all_a.append(np.array(result.a))
-    all_x.append(np.array(result.x).reshape(result.n_spikes, 2))
-
-all_a = np.concatenate(all_a)
-all_x = np.concatenate(all_x)
-img = render.gaussian_image(all_a, all_x, N=2048, sigma=0.005)
-```
-
-### Choosing a backend
-
-| Backend | When to use |
-|---------|-------------|
-| `"cpp"` | Default. Fast C++ L-BFGS via cppoptlib. Always available. |
-| `"ceres"` | Ceres Solver L-BFGS. Slightly more robust on ill-conditioned frames; macOS wheels include it, Linux requires a from-source build. |
-| `"jax"` | JAX static SFW, GPU-capable. Compile-once / run-many pattern; best for large stacks. Requires `pip install og-smlm[jax]`. |
-| `"torch"` | PyTorch reference backend (square frames only). Requires `pip install og-smlm[torch]`. |
 
 ### CLI
 
@@ -167,43 +42,185 @@ img = render.gaussian_image(all_a, all_x, N=2048, sigma=0.005)
 sfw-reconstruct path/to/stack.tif --output reconstruction.npz
 ```
 
-Key flags:
+Useful flags:
+
 ```
---sigma 0.015        # PSF sigma in [0, 1] units; auto-estimated if omitted
---lambda-scale 1e-4  # regularisation = scale × per-frame noise std
+--sigma 0.015        # PSF sigma in [0, 1] units; auto-estimated when omitted
+--lambda-scale 1e-4  # regularisation = scale x per-frame noise std
 --max-spikes 160     # max Diracs per frame
 --backend cpp        # cpp (default) | ceres | jax | torch
---n-frames 500       # process only the first N frames
+--n-frames 500       # subsample the stack
 ```
 
 The output `.npz` contains `a` (amplitudes), `x` (positions, shape `(N, 2)`),
-and `frame_idx` (source frame index per spike).
+and `frame_idx` (per-spike source frame).
 
-## End-to-end example
+### Python
 
-`main.py` at the repo root reconstructs a single frame from the
-[EPFL SMLM benchmark](https://srm.epfl.ch/DatasetDetails?id=14) stack and
-saves a side-by-side PNG of the acquisition and the super-resolved render:
+```python
+import sfw
+from sfw import render
 
-```bash
-pip install og-smlm matplotlib   # matplotlib is not in the base install
+# Per-frame solver, C++ backend (Ny, Nx = frame shape; pass Ny == Nx for square)
+run = sfw.create_runner(Ny=256, Nx=256, gauche=0.0, droit=1.0, sigma=0.015, backend="cpp")
+result = run(acquisition, regul=1e-3)
+# result.a, result.x, result.n_spikes, result.energy, ...
 
-# Download the experimental stack from https://srm.epfl.ch/DatasetDetails?id=14
-# and place it at mdpi_smlm/real_data_smlm.tif, then:
-python main.py
+# Render the measure as a super-resolved image:
+img = render.gaussian_image(result.a, result.x, N=1024, sigma=0.005)
 ```
 
-`examples/` contains the full multi-frame drivers (JAX and PyTorch backends,
-checkpoint logic, parallel processing) used for the benchmark experiments.
+#### Rectangular frames
 
-## Development
+`Ny != Nx` works, but mind the geometry: the pixel pitch is isotropic, so the
+column (x) domain spans `[0, 1]` while the row (y) domain spans `[0, Ny/Nx]`.
+Convert positions to pixels with `render.measure_to_pixels` (and render with
+`gaussian_image(N=Nx, N_y=Ny)`) — a bare `y * Ny` squashes one axis and looks
+like a transpose.
+
+```python
+import numpy as np
+import sfw
+from sfw import render
+
+Ny, Nx = acquisition.shape           # (rows, cols), e.g. 128 x 256
+run = sfw.create_runner(Ny, Nx, gauche=0.0, droit=1.0, sigma=0.01, backend="cpp")
+result = run(acquisition, regul=1e-3)
+
+# result.x columns are [y, x]; convert to pixels with the correct per-axis scale:
+pos = np.array(result.x).reshape(result.n_spikes, 2)
+rows, cols = render.measure_to_pixels(pos, Ny, Nx)   # handles the [0, Ny/Nx] y-domain
+
+# Render at the native aspect ratio (N = width, N_y = height):
+img = render.gaussian_image(result.a, result.x, N=4 * Nx, sigma=0.0025, N_y=4 * Ny)
+```
+
+`main.py` includes a runnable synthetic rectangular demo (no download required).
+
+### napari plugin
+
+```bash
+napari            # then: Plugins -> SFW Reconstruction
+```
+
+The widget takes the active Image layer, runs SFW per frame, and adds two
+Image layers with the reconstruction: a per-frame super-resolved stack that
+follows the time slider, and a sum projection over all frames (hidden by
+default).
+
+## Astronomy / JWST PSF
+
+`sfw.astro` (the `astro` extra) adapts the SFW pipeline to wide-field astronomy —
+detecting stars/clumps in JWST images — and lets the C++ backend use the **real
+instrument PSF** instead of an isotropic Gaussian.
+
+```python
+import sfw
+from sfw import astro
+
+img = astro.load_fits_image("crop.fits")          # FITS → normalised array
+kernel = astro.jwst_psf_stpsf("F444W")            # real NIRCam PSF (via stpsf/WebbPSF)
+# kernel = astro.jwst_psf_from_fits("PSF_F444W.fits")   # or an empirical FITS PSF
+
+# Reconstruct with the true PSF (C++ backends only):
+run = sfw.create_runner(*img.shape, 0.0, 1.0, sigma=0.01, backend="cpp", psf=kernel)
+result = run(img, regul=8e-2)
+```
+
+Capabilities:
+
+- **FITS I/O** — `load_fits_image`, `jwst_psf_from_fits`.
+- **JWST PSF generation** — `jwst_psf_stpsf(filter, detector_position=…)` builds the
+  field-of-view-dependent PSF with `stpsf` (formerly WebbPSF); point `STPSF_PATH`
+  at the reference data directory.
+- **Gaussian bridge** — `fit_gaussian_sigma` collapses any PSF to an effective σ
+  for the Gaussian forward model (the cheap approximation).
+- **True PSF in C++** — pass `psf=` to `sfw.create_runner` (cppoptlib/ceres) to
+  convolve with an arbitrary kernel; gradients/certificate are PSF-agnostic, so
+  there is no Gaussian assumption left in the forward model.
+- **Field-dependent PSF** — `build_sigma_map` (σ interpolated across the detector)
+  and `run_field_dependent(sigma_px_fn=… | psf_fn=…)` reconstruct patch-by-patch
+  with the local PSF. Note: for stable optics (e.g. JWST F444W, σ varies ~±0.3%)
+  a single PSF over the whole frame is both faster and more accurate — patching
+  pays off only when the PSF genuinely varies across the field, or when the frame
+  is too large to solve whole.
+
+### Field-dependent PSF (patching)
+
+When the PSF varies across the frame, reconstruct patch-by-patch with
+`run_field_dependent`. You supply a callable that returns the local PSF at an
+**image pixel** `(row, col)`; the helper tiles the image (`n_patch`), runs each
+tile on the C++ backend with its local PSF, drops halo (`overlap`) detections,
+and returns positions in **global pixel** coordinates.
+
+```python
+import sfw
+from sfw import astro
+
+img = astro.load_fits_image("large_cutout.fits")
+Ny, Nx = img.shape
+
+# Map an image pixel to the detector position the crop occupies, then ask stpsf
+# for the PSF there. (Use the FITS WCS for a real frame; here a linear span.)
+det_r0, det_r1, det_c0, det_c1 = 0, 2048, 0, 2048
+
+def psf_at(row, col):
+    det = (det_c0 + col / Nx * (det_c1 - det_c0),   # stpsf wants (x=col, y=row)
+           det_r0 + row / Ny * (det_r1 - det_r0))
+    return astro.prepare_psf_kernel(astro.jwst_psf_stpsf("F444W", detector_position=det), size=41)
+
+fr = astro.run_field_dependent(img, psf_fn=psf_at, regul=8e-2, n_patch=(2, 2), overlap=16)
+residual = img - astro.field_model_psf(fr, Ny, Nx)   # fr.a, fr.x (pixels), fr.n_spikes
+```
+
+The cheaper Gaussian variant takes `sigma_px_fn=(row, col) -> σ_pixels` instead
+of `psf_fn` (often `build_sigma_map(...).at(det_row, det_col)`), and its residual
+is `field_model` rather than `field_model_psf`. **Don't patch unless you must**:
+for a near-constant PSF a single full-frame `create_runner(..., psf=kernel)` run
+is faster *and* more accurate (patch seams through bright/crowded regions and
+circular-FFT wrap of a large kernel in a small tile both degrade the result).
+
+Runnable drivers live in `examples/astro/` (see its README):
+`clump_reconstruction.py`, `compare_psf.py` (Gaussian σ vs JWST-fit σ),
+`bench_custom_psf.py` (Gaussian vs true PSF — speed/accuracy), `compare_fov.py`
+and `compare_psf_modes.py` (field-dependence).
+
+## Building from source
+
+You need a C++20 compiler (GCC 12+, Clang 14+, Apple Clang 15+). Eigen is
+auto-fetched if not present; Ceres (optional, enables the Ceres backend) and
+FFTW (optional, accelerates the forward operator) are detected from the
+system:
+
+```bash
+# macOS:
+brew install eigen ceres-solver fftw
+# Debian/Ubuntu:
+sudo apt install libeigen3-dev libceres-dev libfftw3-dev
+
+pip install og-smlm
+```
+
+For local development on this repo:
 
 ```bash
 uv sync --extra all --extra dev
-make build       # editable install via scikit-build-core → CMake
-make test
+make build       # editable install via scikit-build-core -> CMake
+make test        # full pytest suite
 make format && make lint
 ```
+
+## Examples
+
+`examples/` contains the end-to-end real-data drivers used during development:
+
+- `smlm_real_data_jax.py` — JAX backend on the EPFL SMLM challenge stack
+- `smlm_real_data_torch.py` — PyTorch backend on the same data
+
+Both expect the `data_smlm/` data directory to be present at the repo root.
+
+`examples/astro/` holds the JWST drivers (require the `astro` extra) — see
+`examples/astro/README.md`.
 
 ## License
 

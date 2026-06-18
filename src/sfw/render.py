@@ -81,6 +81,41 @@ def gaussian_image(
     return img
 
 
+def measure_to_pixels(
+    x: np.ndarray,
+    Ny: int,
+    Nx: int,
+    extent: tuple[float, float] = (0.0, 1.0),
+) -> tuple[np.ndarray, np.ndarray]:
+    """Convert measure positions (domain units) to pixel coordinates.
+
+    Uses the same ``(N-1)/range`` convention as the C++ forward model
+    (``pixel_scale_x/y``) and :func:`gaussian_image` (``np.linspace``). Pixel
+    pitch is isotropic, so for a non-square frame the row (y) axis spans
+    ``[extent[0], extent[0] + range_x * Ny / Nx]`` while the column (x) axis
+    spans ``extent``. A naive ``y * Ny`` therefore squashes one axis on
+    rectangular frames (it looks like a transpose); this helper applies the
+    correct per-axis scale.
+
+    Parameters
+    ----------
+    x : (N, 2) positions; column 0 is the row (y) coordinate, column 1 the
+        column (x) coordinate, both in ``extent`` units.
+    Ny, Nx : frame shape (rows, columns).
+    extent : (left, right) bounds of the column (x) axis.
+
+    Returns
+    -------
+    rows, cols : (N,) float arrays of pixel coordinates (row, column).
+    """
+    x = np.asarray(x, dtype=np.float64).reshape(-1, 2)
+    range_x = float(extent[1]) - float(extent[0])
+    range_y = range_x * Ny / Nx
+    rows = (x[:, 0] - extent[0]) * (Ny - 1) / range_y
+    cols = (x[:, 1] - extent[0]) * (Nx - 1) / range_x
+    return rows, cols
+
+
 def save_super_resolved(
     a: np.ndarray,
     x: np.ndarray,

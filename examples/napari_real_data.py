@@ -19,7 +19,7 @@ import napari  # noqa: E402
 import tifffile  # noqa: E402
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-STACK_PATH = REPO_ROOT / "mdpi_smlm" / "real_data_smlm.tif"
+STACK_PATH = REPO_ROOT / "data_smlm" / "real_data_smlm.tif"
 
 
 def main() -> int:

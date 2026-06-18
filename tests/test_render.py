@@ -13,7 +13,12 @@ matplotlib.use("Agg")  # headless backend for plot_overlay tests
 import matplotlib.pyplot as plt
 import numpy as np
 
-from sfw.render import gaussian_image, plot_overlay, save_super_resolved
+from sfw.render import (
+    gaussian_image,
+    measure_to_pixels,
+    plot_overlay,
+    save_super_resolved,
+)
 
 
 # ── gaussian_image ──────────────────────────────────────────────────────────
@@ -80,6 +85,40 @@ def test_extent_shifts_centres():
     peak_shifted = np.unravel_index(img_shifted.argmax(), img_shifted.shape)
     # (0.5, 0.5) is the centre of [0,1]² but quarter-way of [0,2]².
     assert peak_shifted[0] < peak_unit[0]
+
+
+# ── measure_to_pixels ────────────────────────────────────────────────────────
+
+
+def test_measure_to_pixels_square_uses_n_minus_1():
+    """Square frame: positions in [0,1] map to [0, N-1] (the (N-1) convention)."""
+    rows, cols = measure_to_pixels(np.array([[0.0, 0.0], [1.0, 1.0]]), 256, 256)
+    np.testing.assert_allclose(rows, [0.0, 255.0])
+    np.testing.assert_allclose(cols, [0.0, 255.0])
+
+
+def test_measure_to_pixels_rectangular_no_transpose():
+    """Rectangular frame: the y-domain max (Ny/Nx) maps to row Ny-1, and x=1
+    maps to col Nx-1 — i.e. per-axis scaling, not a squashed/transposed map."""
+    Ny, Nx = 128, 256
+    range_y = Ny / Nx  # y-domain is [0, Ny/Nx]
+    rows, cols = measure_to_pixels(
+        np.array([[0.0, 0.0], [range_y, 1.0], [range_y / 2, 0.5]]), Ny, Nx
+    )
+    np.testing.assert_allclose(rows, [0.0, Ny - 1, (Ny - 1) / 2])
+    np.testing.assert_allclose(cols, [0.0, Nx - 1, (Nx - 1) / 2])
+
+
+def test_measure_to_pixels_inverts_gaussian_image_grid():
+    """measure_to_pixels agrees with where gaussian_image rasterises a spike."""
+    Ny, Nx = 64, 96
+    range_y = Ny / Nx
+    x = np.array([[0.3 * range_y, 0.7]])
+    rows, cols = measure_to_pixels(x, Ny, Nx)
+    img = gaussian_image(np.array([1.0]), x, N=Nx, N_y=Ny, sigma=0.01)
+    peak_row, peak_col = np.unravel_index(img.argmax(), img.shape)
+    assert abs(peak_row - rows[0]) <= 1
+    assert abs(peak_col - cols[0]) <= 1
 
 
 # ── plot_overlay ────────────────────────────────────────────────────────────
