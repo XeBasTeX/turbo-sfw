@@ -33,7 +33,9 @@
 #include <cstring>
 #include <optional>
 #include <string>
+#include <tuple>
 #include <type_traits>
+#include <utility>
 #include <vector>
 
 namespace py = pybind11;
@@ -208,6 +210,64 @@ SFWResult run_sfw_cppoptlib(const Mat<T> &acq, int Ny, int Nx, int nIter,
   throw std::invalid_argument("unknown LineSearchKind");
 }
 
+// ── Amplitude-only convex solve (fixed positions) ────────────────────────────
+// Exposes the SFW inner convex step as a standalone operation: given fixed
+// positions `x` and an acquisition, minimise L(a) = ½‖phi(a,x) − y‖² + lam‖a‖₁
+// over the amplitudes only.  Same objective/gradient/solver as `solve_convex`
+// inside run_sfw_cppoptlib_impl.
+
+template <template <class, int> class LS, typename T>
+std::pair<Vec<T>, double>
+optimize_amp_cppoptlib_impl(const Mat<T> &acq, const Mat<T> &x, int Ny, int Nx,
+                            double regul, double gauche, double droit,
+                            double sigma, int lbfgs_maxiter, bool nonneg,
+                            const Vec<T> *a0, const Mat<T> *custom_psf) {
+  ForwardModel<T> model =
+      get_model<T>(Ny, Nx, gauche, droit, sigma, custom_psf);
+  const MatC<T> acq_f = model.rfft(acq);
+  const int K = static_cast<int>(x.rows());
+
+  Vec<T> a = (a0 != nullptr) ? *a0 : Vec<T>::Ones(K);
+  if (K > 0 && lbfgs_maxiter > 0) {
+    ConvexProblem<T> prob;
+    prob.x_ptr = &x;
+    prob.acq_f_ptr = &acq_f;
+    prob.lam = regul;
+    prob.model_ptr = &model;
+    cppoptlib::solver::Lbfgs<ConvexProblem<T>, 10, LS> solver(
+        make_iter_progress<ConvexProblem<T>>(lbfgs_maxiter));
+    cppoptlib::function::FunctionState<T> state(a);
+    a = std::get<0>(solver.Minimize(prob, state)).x;
+  }
+  if (nonneg) {
+    a = a.cwiseMax(T(0));
+  }
+  double loss =
+      double(loss_grad_a<T>(a, x, acq_f, regul, model, true, false).first);
+  return {a, loss};
+}
+
+template <typename T>
+std::pair<Vec<T>, double>
+optimize_amp_cppoptlib(const Mat<T> &acq, const Mat<T> &x, int Ny, int Nx,
+                       double regul, double gauche, double droit, double sigma,
+                       int lbfgs_maxiter, bool nonneg, LineSearchKind ls,
+                       const Vec<T> *a0, const Mat<T> *custom_psf) {
+  switch (ls) {
+  case LineSearchKind::MoreThuente:
+    return optimize_amp_cppoptlib_impl<
+        cppoptlib::solver::linesearch::MoreThuente, T>(
+        acq, x, Ny, Nx, regul, gauche, droit, sigma, lbfgs_maxiter, nonneg, a0,
+        custom_psf);
+  case LineSearchKind::HagerZhang:
+    return optimize_amp_cppoptlib_impl<
+        cppoptlib::solver::linesearch::HagerZhang, T>(
+        acq, x, Ny, Nx, regul, gauche, droit, sigma, lbfgs_maxiter, nonneg, a0,
+        custom_psf);
+  }
+  throw std::invalid_argument("unknown LineSearchKind");
+}
+
 // ── Single-frame numpy wrapper ───────────────────────────────────────────────
 
 // Convert an optional PSF stamp (numpy, any 2-D float) to a Mat<T>.  Returns
@@ -253,6 +313,96 @@ SFWResult run_sfw_impl(py::array_t<T> acquis_np, double regul, int nIter,
   py::gil_scoped_release release;
   return run_sfw_cppoptlib<T>(acq, Ny, Nx, nIter, regul, gauche, droit, sigma,
                               lbfgs_maxiter, tol, merge_dist, ls, custom_psf);
+}
+
+// ── Amplitude-only convex solve: numpy wrapper ───────────────────────────────
+
+template <typename T>
+std::pair<py::array_t<T>, double>
+optimize_amplitudes_impl(py::array_t<T> acquis_np, py::array_t<T> x_np,
+                         double regul, const py::object &a0_obj, double gauche,
+                         double droit, double sigma, int lbfgs_maxiter,
+                         bool nonneg, LineSearchKind ls,
+                         const Mat<T> *custom_psf = nullptr) {
+  auto buf = acquis_np.request();
+  if (buf.ndim != 2) {
+    throw std::invalid_argument("acquis must be a 2D array");
+  }
+  int Ny = static_cast<int>(buf.shape[0]);
+  int Nx = static_cast<int>(buf.shape[1]);
+  if (Ny % 2 != 0 || Nx % 2 != 0) {
+    throw std::invalid_argument("Ny and Nx must be even");
+  }
+
+  auto xbuf = x_np.request();
+  if (xbuf.ndim != 2 || xbuf.shape[1] != 2) {
+    throw std::invalid_argument("x must have shape (K, 2)");
+  }
+  const int K = static_cast<int>(xbuf.shape[0]);
+
+  using RMat =
+      Eigen::Matrix<T, Eigen::Dynamic, Eigen::Dynamic, Eigen::RowMajor>;
+  Mat<T> acq = Eigen::Map<const RMat>(static_cast<const T *>(buf.ptr), Ny, Nx);
+  Mat<T> x = Eigen::Map<const RMat>(static_cast<const T *>(xbuf.ptr), K, 2);
+
+  Vec<T> a0;
+  const Vec<T> *a0_ptr = nullptr;
+  if (!a0_obj.is_none()) {
+    auto a0_arr =
+        py::cast<py::array_t<T, py::array::c_style | py::array::forcecast>>(
+            a0_obj);
+    auto abuf = a0_arr.request();
+    if (abuf.ndim != 1 || static_cast<int>(abuf.shape[0]) != K) {
+      throw std::invalid_argument("a0 must be 1-D with length == len(x)");
+    }
+    a0 = Eigen::Map<const Vec<T>>(static_cast<const T *>(abuf.ptr), K);
+    a0_ptr = &a0;
+  }
+
+  Vec<T> a;
+  double loss = 0.0;
+  {
+    py::gil_scoped_release release;
+    std::tie(a, loss) = optimize_amp_cppoptlib<T>(
+        acq, x, Ny, Nx, regul, gauche, droit, sigma, lbfgs_maxiter, nonneg, ls,
+        a0_ptr, custom_psf);
+  }
+
+  py::array_t<T> a_out(K);
+  if (K > 0) {
+    std::memcpy(a_out.mutable_data(), a.data(), sizeof(T) * K);
+  }
+  return {a_out, loss};
+}
+
+// ── Amplitude-only convex solve: Python-facing dispatcher ────────────────────
+
+py::object optimize_amplitudes(py::object acquis_obj, py::object x_obj,
+                               double regul, const py::object &a0,
+                               double gauche, double droit, double sigma,
+                               int lbfgs_maxiter,
+                               int /* lbfgs_memory — fixed (m=10) */,
+                               const std::string &dtype,
+                               const std::string &line_search, bool nonneg,
+                               const py::object &psf) {
+  const LineSearchKind ls = parse_line_search(line_search);
+  if (dtype == "float64" || dtype == "f64" || dtype == "double") {
+    auto k = psf_to_mat<double>(psf);
+    auto [a, loss] = optimize_amplitudes_impl<double>(
+        py::cast<py::array_t<double>>(acquis_obj),
+        py::cast<py::array_t<double>>(x_obj), regul, a0, gauche, droit, sigma,
+        lbfgs_maxiter, nonneg, ls, k ? &*k : nullptr);
+    return py::make_tuple(a, loss);
+  }
+  if (dtype == "float32" || dtype == "f32" || dtype == "float") {
+    auto k = psf_to_mat<float>(psf);
+    auto [a, loss] = optimize_amplitudes_impl<float>(
+        py::cast<py::array_t<float>>(acquis_obj),
+        py::cast<py::array_t<float>>(x_obj), regul, a0, gauche, droit, sigma,
+        lbfgs_maxiter, nonneg, ls, k ? &*k : nullptr);
+    return py::make_tuple(a, loss);
+  }
+  throw std::invalid_argument("dtype must be 'float32' or 'float64'");
 }
 
 // ── Parallel batch (std::thread, float64 only) ───────────────────────────────
@@ -494,6 +644,34 @@ PYBIND11_MODULE(_cpp_sfw, m) {
       "FFT plans (FFTW_MEASURE) and the PSF are cached per-thread per unique\n"
       "(Ny, Nx, gauche, droit, sigma, psf, dtype). SFWResult fields are always\n"
       "float64. SFWResult.runtime excludes plan/PSF setup time.");
+
+  m.def(
+      "optimize_amplitudes", &optimize_amplitudes, py::arg("acquis"),
+      py::arg("x"), py::arg("regul"), py::arg("a0") = py::none(),
+      py::arg("gauche") = 0.0, py::arg("droit") = 1.0, py::arg("sigma") = 0.02,
+      py::arg("lbfgs_maxiter") = 50, py::arg("lbfgs_memory") = 10,
+      py::arg("dtype") = "float64", py::arg("line_search") = "MORE_THUENTE",
+      py::arg("nonneg") = false, py::arg("psf") = py::none(),
+      "Optimise amplitudes only, with positions fixed (the SFW convex step).\n\n"
+      "Minimises L(a) = 0.5*||phi(a,x) - acquis||^2 + regul*||a||_1 over the\n"
+      "amplitudes a, holding the positions x fixed.\n\n"
+      "acquis        : (Ny, Nx) numpy array (float32 or float64); Ny, Nx even\n"
+      "x             : (K, 2) positions; column 0 = y (row), column 1 = x (col),\n"
+      "                in physical units anchored at `gauche`\n"
+      "regul         : L1 regularisation weight lambda\n"
+      "a0            : optional (K,) initial amplitudes (default: all ones)\n"
+      "gauche / droit: physical-space bounds for the column (x) axis; the row\n"
+      "                axis is derived to keep the pixel pitch isotropic\n"
+      "sigma         : Gaussian PSF standard deviation in physical units\n"
+      "lbfgs_maxiter : maximum L-BFGS iterations\n"
+      "lbfgs_memory  : accepted for API compatibility; fixed at compile time "
+      "(m=10)\n"
+      "dtype         : 'float32' or 'float64' (default 'float64')\n"
+      "line_search   : 'MORE_THUENTE' (default) or 'HAGER_ZHANG'; see run_sfw\n"
+      "nonneg        : if True, clamp negative amplitudes to 0 after the solve\n"
+      "psf           : optional (kh, kw) PSF stamp; see run_sfw\n\n"
+      "Returns a tuple (a, loss): a is a (K,) numpy array of optimised\n"
+      "amplitudes (same dtype as acquis); loss is the final objective value.");
 
   m.def(
       "render", &render, py::arg("a"), py::arg("x"), py::arg("N_out_y"),

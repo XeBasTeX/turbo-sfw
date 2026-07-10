@@ -53,6 +53,19 @@ def backend(request):
     return mod.run_sfw, dtype
 
 
+@pytest.fixture(
+    params=[
+        pytest.param(("sfw._cpp_sfw", np.float32), id="cppoptlib"),
+        pytest.param(("sfw._cpp_sfw_ceres", np.float64), id="ceres"),
+    ]
+)
+def amp_backend(request):
+    """(module, ndarray dtype) for the standalone amplitude optimiser."""
+    modname, dtype = request.param
+    mod = _import_backend(modname)
+    return mod, dtype
+
+
 # ── fixtures ─────────────────────────────────────────────────────────────────
 
 
@@ -211,3 +224,116 @@ class TestRectangular:
         assert len(results) == 2
         for r in results:
             assert r.n_spikes >= 1
+
+
+# ── Standalone amplitude optimiser (SFW convex step) ─────────────────────────
+
+
+def _objective(a, x, acquis, regul):
+    """L(a) = ½‖Φ(a,x) − acquis‖² + regul·‖a‖₁ via the numpy forward model."""
+    from sfw.astro import gaussian_forward
+
+    a = np.asarray(a, dtype=np.float64)
+    x = np.asarray(x, dtype=np.float64).reshape(-1, 2)
+    Ny, Nx = acquis.shape
+    fwd = gaussian_forward(a, x, Ny, Nx, gauche=GAUCHE, droit=DROIT, sigma=SIGMA)
+    resid = fwd - acquis.astype(np.float64)
+    return 0.5 * float(np.sum(resid**2)) + regul * float(np.sum(np.abs(a)))
+
+
+class TestOptimizeAmplitudes:
+    def test_recovers_ground_truth_amplitudes(self, amp_backend, two_spikes):
+        mod, dtype = amp_backend
+        pos, amp = two_spikes
+        acquis = make_synth_frame(pos, amp, dtype=dtype)
+        dtype_str = "float32" if dtype == np.float32 else "float64"
+        x = np.asarray(pos, dtype=dtype)
+        a, loss = mod.optimize_amplitudes(
+            acquis,
+            x,
+            1e-6,
+            gauche=GAUCHE,
+            droit=DROIT,
+            sigma=SIGMA,
+            dtype=dtype_str,
+        )
+        a = np.asarray(a)
+        assert a.shape == (len(amp),)
+        # Small L1 shrinkage biases amplitudes slightly low; allow a loose tol.
+        assert np.allclose(a, amp, atol=5e-3), f"got {a.tolist()}, want {amp}"
+        assert np.isfinite(loss)
+
+    def test_loss_not_above_initial(self, amp_backend, two_spikes):
+        """The convex step must not increase the objective vs the a0 start."""
+        mod, dtype = amp_backend
+        pos, amp = two_spikes
+        acquis = make_synth_frame(pos, amp, dtype=dtype)
+        dtype_str = "float32" if dtype == np.float32 else "float64"
+        x = np.asarray(pos, dtype=dtype)
+        a0 = np.ones(len(pos), dtype=dtype)
+        regul = 5e-4
+        init_loss = _objective(a0, x, acquis, regul)
+        a, loss = mod.optimize_amplitudes(
+            acquis,
+            x,
+            regul,
+            a0=a0,
+            gauche=GAUCHE,
+            droit=DROIT,
+            sigma=SIGMA,
+            dtype=dtype_str,
+        )
+        assert loss <= init_loss + 1e-4
+        # Reported loss agrees with the numpy objective at the returned a.
+        assert abs(loss - _objective(a, x, acquis, regul)) < 1e-4 * (
+            abs(init_loss) + 1.0
+        )
+
+    def test_nonneg_clamps_negatives(self, amp_backend):
+        """Reconstructing a single Gaussian from two off-centre positions on the
+        same side forces one amplitude negative (extrapolation); `nonneg=True`
+        clamps it to zero and leaves the positive entry untouched."""
+        mod, dtype = amp_backend
+        acquis = make_synth_frame([[0.40, 0.60]], [2.0], dtype=dtype)
+        dtype_str = "float32" if dtype == np.float32 else "float64"
+        x = np.asarray([[0.40, 0.62], [0.40, 0.66]], dtype=dtype)
+        # regul=0 -> pure least squares, so the split is unpenalised.
+        a_free, _ = mod.optimize_amplitudes(
+            acquis,
+            x,
+            0.0,
+            gauche=GAUCHE,
+            droit=DROIT,
+            sigma=SIGMA,
+            dtype=dtype_str,
+        )
+        a_clamped, _ = mod.optimize_amplitudes(
+            acquis,
+            x,
+            0.0,
+            gauche=GAUCHE,
+            droit=DROIT,
+            sigma=SIGMA,
+            dtype=dtype_str,
+            nonneg=True,
+        )
+        a_free = np.asarray(a_free)
+        a_clamped = np.asarray(a_clamped)
+        assert (a_free < 0).any(), f"expected a negative amplitude, got {a_free}"
+        assert (a_clamped >= 0).all()
+        assert np.allclose(a_clamped, np.maximum(a_free, 0.0))
+
+    def test_ceres_float32_raises(self):
+        ceres = _import_backend("sfw._cpp_sfw_ceres")
+        y = np.zeros((N_ECH, N_ECH), dtype=np.float64)
+        x = np.array([[0.4, 0.6]], dtype=np.float64)
+        with pytest.raises(ValueError):
+            ceres.optimize_amplitudes(
+                y,
+                x,
+                1e-3,
+                gauche=GAUCHE,
+                droit=DROIT,
+                sigma=SIGMA,
+                dtype="float32",
+            )
