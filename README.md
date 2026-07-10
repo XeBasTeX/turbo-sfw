@@ -95,6 +95,27 @@ img = render.gaussian_image(result.a, result.x, N=4 * Nx, sigma=0.0025, N_y=4 * 
 
 `main.py` includes a runnable synthetic rectangular demo (no download required).
 
+#### Amplitudes for fixed positions (convex step)
+
+To refit only the amplitudes for a known set of positions — the SFW convex
+step, `min_a ½‖Φ(a, x) − y‖² + λ‖a‖₁` with `x` held fixed — use
+`create_amplitude_optimizer`. Handy for re-scoring a support after
+moving/merging spikes or for warm-starting.
+
+```python
+import numpy as np
+import sfw
+
+opt = sfw.create_amplitude_optimizer(Ny, Nx, gauche=0.0, droit=1.0, sigma=0.01, backend="cpp")
+
+x = np.array([[0.40, 0.60], [0.25, 0.30]])   # (K, 2), columns [y, x]
+a, loss = opt(acquisition, x, regul=1e-3)     # a: (K,) amplitudes; loss: final objective
+# opt(acquisition, x, regul, a0=my_init)      # optional warm start (default: ones)
+```
+
+Both backends (`backend="cpp"` / `"ceres"`) are supported, as is `psf=`. Pass
+`nonneg=True` to clamp negative amplitudes to zero after the solve.
+
 ### napari plugin
 
 ```bash

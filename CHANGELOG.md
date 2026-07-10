@@ -7,6 +7,11 @@ the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html
 ## [Unreleased]
 
 ### Added
+- `sfw.create_amplitude_optimizer(...)` — standalone amplitude-only convex
+  solve (the SFW convex step) for a caller-supplied set of fixed positions,
+  minimising `½‖Φ(a, x) − y‖² + λ‖a‖₁` over the amplitudes. Backed by a new
+  `optimize_amplitudes` in both C++ backends (cppoptlib + Ceres); returns
+  `(a, loss)`, accepts an optional `a0` warm start and a `nonneg` flag.
 - `LICENSE` file (MIT) and `CHANGELOG.md`.
 - `py.typed` marker so downstream type-checkers pick up the bundled `.pyi`
   stubs for `_cpp_sfw` and `_cpp_sfw_ceres`.
