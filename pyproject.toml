@@ -133,3 +133,13 @@ environment = { MACOSX_DEPLOYMENT_TARGET = "14.0" }
 testpaths = ["tests"]
 # src-layout: pytest discovers the installed `sfw` package, not the source tree.
 # pythonpath kept off intentionally — use `pip install -e .` for development.
+filterwarnings = [
+    # Napari 0.7.x still configures its EventedModel with Pydantic's
+    # deprecated ``json_encoders`` setting.  This is emitted while Napari's
+    # test fixture constructs its internal models, outside this package.
+    "ignore:.*json_encoders.*:pydantic.warnings.PydanticDeprecatedSince20",
+]
+markers = [
+    "gui: requires a Qt/Napari viewer",
+    "slow: optional integration test unsuitable for the default edit-test loop",
+]

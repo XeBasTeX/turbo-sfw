@@ -8,13 +8,12 @@ from __future__ import annotations
 
 import numpy as np
 import pytest
+from _helpers import DROIT, GAUCHE, N_ECH, SIGMA, closest_dist, make_synth_frame
 
 import sfw
 
-from _helpers import DROIT, GAUCHE, N_ECH, SIGMA, closest_dist, make_synth_frame
-
-
 REGUL = 5e-4
+GRID = sfw.Grid.from_bounds(GAUCHE, DROIT, N_ECH)
 
 
 def _cpp_available():
@@ -30,7 +29,7 @@ def _ceres_available():
 
 def test_unknown_backend_raises():
     with pytest.raises(ValueError, match="backend"):
-        sfw.create_runner(N_ECH, N_ECH, GAUCHE, DROIT, SIGMA, backend="nope")
+        sfw.create_runner(GRID, SIGMA, backend="nope")
 
 
 # ── backend round-trip ───────────────────────────────────────────────────────
@@ -38,9 +37,7 @@ def test_unknown_backend_raises():
 
 @pytest.mark.skipif(not _cpp_available(), reason="C++ backend not built")
 def test_cpp_runner_recovers_single_spike():
-    run = sfw.create_runner(
-        N_ECH, N_ECH, GAUCHE, DROIT, SIGMA, backend="cpp", max_spikes=8
-    )
+    run = sfw.create_runner(GRID, SIGMA, backend="cpp", max_spikes=8)
     acquis = make_synth_frame([[0.4, 0.6]], [1.0])
     res = run(acquis, REGUL)
     assert res.n_spikes >= 1
@@ -49,9 +46,7 @@ def test_cpp_runner_recovers_single_spike():
 
 @pytest.mark.skipif(not _ceres_available(), reason="Ceres backend not built")
 def test_ceres_runner_recovers_single_spike():
-    run = sfw.create_runner(
-        N_ECH, N_ECH, GAUCHE, DROIT, SIGMA, backend="ceres", max_spikes=8
-    )
+    run = sfw.create_runner(GRID, SIGMA, backend="ceres", max_spikes=8)
     acquis = make_synth_frame([[0.4, 0.6]], [1.0]).astype(np.float64)
     res = run(acquis, REGUL)
     assert res.n_spikes >= 1
@@ -69,9 +64,7 @@ def test_cpp_max_spikes_kwarg_respected():
     cpp ``nIter`` argument (each iteration adds one atom), so this also
     verifies that mapping stays in place.
     """
-    run = sfw.create_runner(
-        N_ECH, N_ECH, GAUCHE, DROIT, SIGMA, backend="cpp", max_spikes=2
-    )
+    run = sfw.create_runner(GRID, SIGMA, backend="cpp", max_spikes=2)
     # Five well-separated spikes — without the cap we'd see more than 2.
     positions = [[0.2, 0.2], [0.2, 0.8], [0.8, 0.2], [0.8, 0.8], [0.5, 0.5]]
     acquis = make_synth_frame(positions, [1.0] * 5)

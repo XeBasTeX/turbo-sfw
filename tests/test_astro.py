@@ -1,4 +1,3 @@
-# -*- coding: utf-8 -*-
 """Tests for sfw.astro — FITS I/O, Gaussian-σ fitting, forward/certificate."""
 
 from __future__ import annotations
@@ -74,7 +73,7 @@ def test_gaussian_forward_matches_cpp_backend():
     # forward produces (peak ~0.04 here), else it dominates the relative error.
     img = img + 1e-4 * rng.standard_normal((Ny, Nx))
 
-    run = sfw.create_runner(Ny, Nx, 0.0, 1.0, sigma, backend="cpp", max_spikes=20)
+    run = sfw.create_runner(sfw.Grid.unit(Nx), sigma, backend="cpp", max_spikes=20)
     res = run(img.astype(np.float64), 1e-5)
     assert res.n_spikes >= 1
     # The numpy forward of the C++ result should explain most of the image.
@@ -183,6 +182,21 @@ def test_field_model_empty_is_zero():
     assert not np.any(model)
 
 
+def test_field_dependent_rejects_odd_image_dimensions():
+    with pytest.raises(ValueError, match="even Ny and Nx"):
+        astro.run_field_dependent(
+            np.zeros((63, 64)), lambda _row, _col: 1.5, regul=1e-3
+        )
+
+
+def test_prepare_psf_kernel_even_limit_fits_inside_patch():
+    kernel = _gaussian_stamp(21, 2.0)
+    cropped = astro.prepare_psf_kernel(kernel, size=10)
+    assert cropped.shape == (9, 9)
+    assert cropped.sum() == pytest.approx(1.0)
+
+
+@pytest.mark.slow
 @pytest.mark.skipif(not _HAS_STPSF, reason="stpsf not installed")
 def test_jwst_psf_stpsf_runs():
     psf = astro.jwst_psf_stpsf("F444W", fov_pixels=31, oversample=2)

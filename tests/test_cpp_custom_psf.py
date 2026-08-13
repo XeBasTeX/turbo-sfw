@@ -1,4 +1,3 @@
-# -*- coding: utf-8 -*-
 """Custom-PSF support in the C++ SFW backends (`psf=` in create_runner)."""
 
 from __future__ import annotations
@@ -54,12 +53,10 @@ def test_gaussian_kernel_matches_analytic_gaussian():
     x = np.array([[0.4, 0.45], [0.6, 0.62]])
     img = astro.gaussian_forward(a, x, Ny, Nx, sigma=sigma)
 
-    run_g = sfw.create_runner(Ny, Nx, 0.0, 1.0, sigma, backend="cpp", max_spikes=30)
+    grid = sfw.Grid.unit(Nx)
+    run_g = sfw.create_runner(grid, sigma, backend="cpp", max_spikes=30)
     run_k = sfw.create_runner(
-        Ny,
-        Nx,
-        0.0,
-        1.0,
+        grid,
         sigma,
         backend="cpp",
         max_spikes=30,
@@ -86,10 +83,9 @@ def test_true_psf_beats_gaussian_on_asymmetric_psf():
     img = astro.psf_forward(a, gt, Ny, Nx, kernel)
 
     sigma = astro.fit_gaussian_sigma(kernel) / Nx
-    run_g = sfw.create_runner(Ny, Nx, 0.0, 1.0, sigma, backend="cpp", max_spikes=40)
-    run_k = sfw.create_runner(
-        Ny, Nx, 0.0, 1.0, sigma, backend="cpp", max_spikes=40, psf=kernel
-    )
+    grid = sfw.Grid.unit(Nx)
+    run_g = sfw.create_runner(grid, sigma, backend="cpp", max_spikes=40)
+    run_k = sfw.create_runner(grid, sigma, backend="cpp", max_spikes=40, psf=kernel)
     rg = run_g(img, 1e-4)
     rk = run_k(img, 1e-4)
 
@@ -106,7 +102,7 @@ def test_psf_forward_matches_cpp_custom_psf():
     gt = np.array([[0.4, 0.4], [0.6, 0.55]])
     img = astro.psf_forward(np.array([1.0, 0.7]), gt, Ny, Nx, kernel)
     run = sfw.create_runner(
-        Ny, Nx, 0.0, 1.0, 0.03, backend="cpp", max_spikes=30, psf=kernel
+        sfw.Grid.unit(Nx), 0.03, backend="cpp", max_spikes=30, psf=kernel
     )
     res = run(img, 1e-4)
     assert res.n_spikes >= 2
@@ -115,10 +111,28 @@ def test_psf_forward_matches_cpp_custom_psf():
     assert rel < 0.2
 
 
+def test_asymmetric_psf_amplitude_uses_true_adjoint():
+    """The fixed-position optimum exposes conjugate-adjoint mistakes directly."""
+    Ny = Nx = 64
+    kernel = _asym_kernel(21)
+    x = np.array([[0.45, 0.55]])
+    basis = astro.psf_forward(np.array([1.0]), x, Ny, Nx, kernel)
+    true_amp = 0.8
+    regul = 1e-4
+    img = true_amp * basis
+    expected = true_amp - regul / float(np.sum(basis**2))
+
+    opt = sfw.create_amplitude_optimizer(
+        sfw.Grid.unit(Nx), 0.03, backend="cpp", psf=kernel, lbfgs_maxiter=100
+    )
+    fitted, _ = opt(img, x, regul)
+    assert float(np.asarray(fitted)[0]) == pytest.approx(expected, abs=2e-3)
+
+
 def test_psf_with_unknown_backend_raises():
     with pytest.raises(ValueError, match="backend"):
         sfw.create_runner(
-            64, 64, 0.0, 1.0, 0.03, backend="jax", psf=_gaussian_kernel(11, 2.0)
+            sfw.Grid.unit(64), 0.03, backend="jax", psf=_gaussian_kernel(11, 2.0)
         )
 
 
@@ -129,7 +143,7 @@ def test_ceres_custom_psf_runs():
     gt = np.array([[0.45, 0.45]])
     img = astro.psf_forward(np.array([1.0]), gt, Ny, Nx, kernel)
     run = sfw.create_runner(
-        Ny, Nx, 0.0, 1.0, 0.03, backend="ceres", max_spikes=20, psf=kernel
+        sfw.Grid.unit(Nx), 0.03, backend="ceres", max_spikes=20, psf=kernel
     )
     res = run(img, 1e-4)
     assert res.n_spikes >= 1

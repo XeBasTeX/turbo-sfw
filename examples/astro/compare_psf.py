@@ -1,4 +1,3 @@
-# -*- coding: utf-8 -*-
 """Compare a hand-guessed Gaussian PSF against a JWST-PSF-derived Gaussian σ.
 
 Runs SFW twice on the same NIRCam F444W crop:

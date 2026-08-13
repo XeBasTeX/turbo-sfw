@@ -6,8 +6,6 @@ Argument types are permissive (``Any``) to mirror pybind11's automatic
 validates at call time, the stub just unblocks ty for downstream code.
 """
 
-from __future__ import annotations
-
 from typing import Any
 
 class SFWResult:

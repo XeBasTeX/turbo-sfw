@@ -1,20 +1,30 @@
-# Standalone clang-tidy config (read by `make tidy` / `make tidy-fix`).
-# Mirrors the ClangTidy block in .clangd so the IDE (clangd LSP) and CLI
-# clang-tidy report the same checks. If you edit one, update the other.
+# Shared clang-tidy policy for the CLI and clangd.
+#
+# Checks target project code only: vendored cppoptlib and third-party/system
+# headers are deliberately excluded from diagnostics and automatic fixes.
 
 Checks: >
+  clang-diagnostic-*,
+  clang-analyzer-*,
+  bugprone-*,
   modernize-*,
   performance-*,
-  bugprone-*,
   readability-*,
-  -bugprone-narrowing-conversions,
   -bugprone-easily-swappable-parameters,
-  -performance-unnecessary-value-param,
+  -bugprone-narrowing-conversions,
+  -modernize-use-auto,
   -modernize-use-trailing-return-type,
-  -readability-magic-numbers,
+  -performance-unnecessary-value-param,
   -readability-identifier-length,
-  -modernize-use-auto
+  -readability-magic-numbers
 
 WarningsAsErrors: ''
-HeaderFilterRegex: 'sfw/.*\.(hpp|h)$'
-FormatStyle: none
+HeaderFilterRegex: '(^|.*/)src/sfw/_cpp/.*\.(h|hh|hpp|hxx)$'
+SystemHeaders: false
+FormatStyle: file
+
+CheckOptions:
+  bugprone-argument-comment.StrictMode: 'true'
+  bugprone-reserved-identifier.AllowedIdentifiers: '_(Float|Py|SFW).*'
+  modernize-use-nullptr.NullMacros: 'NULL'
+  performance-move-const-arg.CheckTriviallyCopyableMove: 'false'

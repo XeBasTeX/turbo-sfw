@@ -16,7 +16,6 @@ import importlib
 
 import numpy as np
 import pytest
-
 from _helpers import (
     DROIT,
     GAUCHE,
@@ -47,10 +46,10 @@ def _import_backend(modname: str):
     ]
 )
 def backend(request):
-    """(run_sfw callable, ndarray dtype) for each available backend."""
+    """(extension module, ndarray dtype) for each available backend."""
     modname, dtype = request.param
     mod = _import_backend(modname)
-    return mod.run_sfw, dtype
+    return mod, dtype
 
 
 @pytest.fixture(
@@ -87,42 +86,61 @@ def two_spikes():
 class TestFFTRoundTrip:
     def test_zero_iter_energy_matches_residual(self, backend):
         """At nIter=1 with a large regul, no spike is added and energy = ½‖y‖²."""
-        run_sfw, dtype = backend
+        mod, dtype = backend
         rng = np.random.default_rng(0)
         y = rng.standard_normal((N_ECH, N_ECH)).astype(dtype)
-        res = run_sfw(y, 100.0, nIter=1, gauche=GAUCHE, droit=DROIT, sigma=SIGMA)
+        res = mod.run_sfw(y, 100.0, nIter=1, gauche=GAUCHE, droit=DROIT, sigma=SIGMA)
         assert res.n_spikes == 0
         expected = 0.5 * float(np.sum(y.astype(np.float64) ** 2))
         assert abs(res.energy[0] - expected) / (expected + 1e-8) < 1e-4
 
 
-class TestOneSpike:
-    def test_finds_spike(self, backend, one_spike):
-        run_sfw, dtype = backend
-        pos, amp = one_spike
-        acquis = make_synth_frame(pos, amp, dtype=dtype)
-        res = run_sfw(acquis, REGUL, nIter=8, gauche=GAUCHE, droit=DROIT, sigma=SIGMA)
-        assert res.n_spikes >= 1
-        assert closest_dist(np.array(res.x).reshape(-1, 2), pos[0]) < TOL_POS
+@pytest.mark.parametrize("bad_regul", [0.0, -1.0, np.nan])
+def test_run_sfw_rejects_invalid_regularisation(backend, bad_regul):
+    mod, dtype = backend
+    with pytest.raises(ValueError, match="regul"):
+        mod.run_sfw(
+            np.zeros((N_ECH, N_ECH), dtype=dtype),
+            bad_regul,
+            gauche=GAUCHE,
+            droit=DROIT,
+            sigma=SIGMA,
+        )
 
+
+def test_cpp_batch_rejects_empty_input():
+    mod = _import_backend("sfw._cpp_sfw")
+    with pytest.raises(ValueError, match="at least one"):
+        mod.run_sfw_batch(
+            np.zeros((0, N_ECH, N_ECH), dtype=np.float64),
+            np.zeros((0,), dtype=np.float64),
+            gauche=GAUCHE,
+            droit=DROIT,
+            sigma=SIGMA,
+        )
+
+
+class TestOneSpike:
     def test_recovers_ground_truth_position(self, backend, one_spike):
-        run_sfw, dtype = backend
+        mod, dtype = backend
         pos, amp = one_spike
         acquis = make_synth_frame(pos, amp, dtype=dtype)
-        cpp_res = run_sfw(
+        result = mod.run_sfw(
             acquis, REGUL, nIter=8, gauche=GAUCHE, droit=DROIT, sigma=SIGMA
         )
-        assert cpp_res.n_spikes >= 1
-        cx = np.array(cpp_res.x).reshape(-1, 2)
+        assert result.n_spikes >= 1
+        cx = np.array(result.x).reshape(-1, 2)
         assert closest_dist(cx, pos[0]) < TOL_POS, (
             f"GT spike {pos[0]} has no recovered counterpart within {TOL_POS:.4f}"
         )
 
     def test_energy_non_increasing(self, backend, one_spike):
-        run_sfw, dtype = backend
+        mod, dtype = backend
         pos, amp = one_spike
         acquis = make_synth_frame(pos, amp, dtype=dtype)
-        res = run_sfw(acquis, 0.05, nIter=8, gauche=GAUCHE, droit=DROIT, sigma=SIGMA)
+        res = mod.run_sfw(
+            acquis, 0.05, nIter=8, gauche=GAUCHE, droit=DROIT, sigma=SIGMA
+        )
         nrj = res.energy
         assert len(nrj) >= 1
         for i in range(1, len(nrj)):
@@ -133,10 +151,12 @@ class TestOneSpike:
 
 class TestTwoSpikes:
     def test_finds_both(self, backend, two_spikes):
-        run_sfw, dtype = backend
+        mod, dtype = backend
         pos, amp = two_spikes
         acquis = make_synth_frame(pos, amp, dtype=dtype)
-        res = run_sfw(acquis, REGUL, nIter=10, gauche=GAUCHE, droit=DROIT, sigma=SIGMA)
+        res = mod.run_sfw(
+            acquis, REGUL, nIter=10, gauche=GAUCHE, droit=DROIT, sigma=SIGMA
+        )
         assert res.n_spikes >= 2
         x_arr = np.array(res.x).reshape(-1, 2)
         for gtp in pos:
@@ -182,7 +202,7 @@ class TestRectangular:
     """
 
     def test_single_spike_recovered(self, backend, shape):
-        run_sfw, dtype = backend
+        mod, dtype = backend
         Ny, Nx = shape
         # Centre of the (anisotropic) position domain.
         range_x = DROIT - GAUCHE
@@ -190,7 +210,9 @@ class TestRectangular:
         gt = [[GAUCHE + 0.5 * range_y, GAUCHE + 0.5 * range_x]]
         acquis = make_synth_frame(gt, [1.0], N=Nx, Ny=Ny, dtype=dtype)
         assert acquis.shape == (Ny, Nx)
-        res = run_sfw(acquis, REGUL, nIter=8, gauche=GAUCHE, droit=DROIT, sigma=SIGMA)
+        res = mod.run_sfw(
+            acquis, REGUL, nIter=8, gauche=GAUCHE, droit=DROIT, sigma=SIGMA
+        )
         assert res.n_spikes >= 1
         x_arr = np.array(res.x).reshape(-1, 2)
         assert closest_dist(x_arr, gt[0]) < 3.0 * range_x / Nx, (
@@ -201,19 +223,9 @@ class TestRectangular:
     def test_batch_accepts_rectangular(self, backend, shape):
         """The batch driver mirrors the single-frame validation."""
         Ny, Nx = shape
-        # Resolve which extension module owns this run_sfw — the SFWResult
-        # type is module_local, so render_splat_batch / run_sfw_batch must be
-        # called on the same module.
-        mod = None
-        for candidate in ("sfw._cpp_sfw", "sfw._cpp_sfw_ceres"):
-            try:
-                m = importlib.import_module(candidate)
-            except ImportError:
-                continue
-            if m.run_sfw is backend[0]:
-                mod = m
-                break
-        assert mod is not None, "could not resolve backend module"
+        # SFWResult is module-local, so the batch call must use the same
+        # extension module as the matching single-frame test.
+        mod, _ = backend
         range_x = DROIT - GAUCHE
         range_y = range_x * Ny / Nx
         gt = [[GAUCHE + 0.5 * range_y, GAUCHE + 0.5 * range_x]]
@@ -263,6 +275,28 @@ class TestOptimizeAmplitudes:
         assert np.allclose(a, amp, atol=5e-3), f"got {a.tolist()}, want {amp}"
         assert np.isfinite(loss)
 
+    def test_fortran_order_inputs_match_c_order(self, amp_backend, two_spikes):
+        """Raw-pointer Eigen maps must not reinterpret NumPy's strides."""
+        mod, dtype = amp_backend
+        pos, amp = two_spikes
+        acquis = make_synth_frame(pos, amp, dtype=dtype)
+        x = np.asarray(pos, dtype=dtype)
+        dtype_str = "float32" if dtype == np.float32 else "float64"
+        kwargs = {
+            "gauche": GAUCHE,
+            "droit": DROIT,
+            "sigma": SIGMA,
+            "dtype": dtype_str,
+        }
+
+        a_c, loss_c = mod.optimize_amplitudes(acquis, x, 1e-6, **kwargs)
+        a_f, loss_f = mod.optimize_amplitudes(
+            np.asfortranarray(acquis), np.asfortranarray(x), 1e-6, **kwargs
+        )
+
+        assert np.allclose(a_f, a_c, atol=5e-5, rtol=5e-5)
+        assert loss_f == pytest.approx(loss_c, abs=5e-5, rel=5e-5)
+
     def test_loss_not_above_initial(self, amp_backend, two_spikes):
         """The convex step must not increase the objective vs the a0 start."""
         mod, dtype = amp_backend
@@ -289,10 +323,11 @@ class TestOptimizeAmplitudes:
             abs(init_loss) + 1.0
         )
 
-    def test_nonneg_clamps_negatives(self, amp_backend):
+    def test_nonneg_solves_constrained_problem(self, amp_backend):
         """Reconstructing a single Gaussian from two off-centre positions on the
-        same side forces one amplitude negative (extrapolation); `nonneg=True`
-        clamps it to zero and leaves the positive entry untouched."""
+        same side forces one amplitude negative (extrapolation). `nonneg=True`
+        drops it and refits the survivor, so the result is the minimiser over
+        {a >= 0} — strictly better than clamping the free solution."""
         mod, dtype = amp_backend
         acquis = make_synth_frame([[0.40, 0.60]], [2.0], dtype=dtype)
         dtype_str = "float32" if dtype == np.float32 else "float64"
@@ -307,7 +342,7 @@ class TestOptimizeAmplitudes:
             sigma=SIGMA,
             dtype=dtype_str,
         )
-        a_clamped, _ = mod.optimize_amplitudes(
+        a_nn, loss_nn = mod.optimize_amplitudes(
             acquis,
             x,
             0.0,
@@ -318,10 +353,12 @@ class TestOptimizeAmplitudes:
             nonneg=True,
         )
         a_free = np.asarray(a_free)
-        a_clamped = np.asarray(a_clamped)
+        a_nn = np.asarray(a_nn)
         assert (a_free < 0).any(), f"expected a negative amplitude, got {a_free}"
-        assert (a_clamped >= 0).all()
-        assert np.allclose(a_clamped, np.maximum(a_free, 0.0))
+        assert (a_nn >= 0).all()
+        # Same support as the naive clamp, but refit — hence a lower objective.
+        assert ((a_nn > 0) == (a_free > 0)).all()
+        assert loss_nn < _objective(np.maximum(a_free, 0.0), x, acquis, 0.0)
 
     def test_ceres_float32_raises(self):
         ceres = _import_backend("sfw._cpp_sfw_ceres")

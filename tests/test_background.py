@@ -4,8 +4,8 @@ Tests for background estimation (sfw.background.estimate_background).
 
 import numpy as np
 import pytest
-from sfw.background import estimate_background
 
+from sfw.background import estimate_background
 
 # ---------------------------------------------------------------------------
 # Helpers

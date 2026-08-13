@@ -14,6 +14,8 @@ import pytest
 pytest.importorskip("napari")
 pytest.importorskip("magicgui")
 
+pytestmark = pytest.mark.gui
+
 
 def _synth_stack(n_frames: int = 2, N: int = 32, sigma_px: float = 1.5) -> np.ndarray:
     """Two-spike-per-frame Gaussian acquisitions, [0, 1] grid."""
@@ -44,6 +46,25 @@ def _drain(gen):
                 phases.append(val)
         except StopIteration as stop:
             return stop.value, n_ticks, phases
+
+
+def _reconstruct_synth(layer, *, state=None):
+    """Run the standard small reconstruction used by widget behavior tests."""
+    from sfw._napari._widget import reconstruct
+
+    return _drain(
+        reconstruct(
+            image=layer,
+            sigma=1.5 / 32,
+            lambda_scale=1e-3,
+            max_spikes=10,
+            n_frames=None,
+            q=2,
+            render_sigma_factor=4.0,
+            backend="cpp",
+            state=state,
+        )
+    )
 
 
 def test_magic_factory_instantiates(make_napari_viewer):
@@ -81,24 +102,9 @@ def test_magic_factory_instantiates(make_napari_viewer):
 
 def test_widget_returns_image_layers(make_napari_viewer):
     """Run the widget end-to-end on synthetic data; expect two image layer tuples."""
-    from sfw._napari._widget import reconstruct
-
     viewer = make_napari_viewer()
     layer = viewer.add_image(_synth_stack(), name="synth")
-
-    result, n_ticks, phases = _drain(
-        reconstruct(
-            image=layer,
-            sigma=1.5 / 32,
-            lambda_scale=1e-3,
-            max_spikes=10,
-            n_frames=None,
-            q=2,
-            render_sigma_factor=4.0,
-            backend="cpp",
-            state=None,
-        )
-    )
+    result, n_ticks, phases = _reconstruct_synth(layer)
 
     # Phase markers (3) + bg ticks (N) + render ticks (N) = 2N + 3.
     assert n_ticks == 2 * 2 + 3
@@ -170,25 +176,13 @@ def test_rerender_uses_cached_results(make_napari_viewer):
     """
     from types import SimpleNamespace
 
-    from sfw._napari._widget import reconstruct, rerender
+    from sfw._napari._widget import rerender
 
     viewer = make_napari_viewer()
     layer = viewer.add_image(_synth_stack(), name="synth")
 
     state = SimpleNamespace(active_worker=None, last_cache=None)
-    result, _, _ = _drain(
-        reconstruct(
-            image=layer,
-            sigma=1.5 / 32,
-            lambda_scale=1e-3,
-            max_spikes=10,
-            n_frames=None,
-            q=2,
-            render_sigma_factor=4.0,
-            backend="cpp",
-            state=state,
-        )
-    )
+    result, _, _ = _reconstruct_synth(layer, state=state)
     (orig_frames, _, _), _ = result
     assert orig_frames.shape == (2, 64, 64)
 
@@ -215,7 +209,7 @@ def test_rerender_uses_cached_results(make_napari_viewer):
     )
     assert n_ticks == 2 + 1  # 2 frames + 1 phase marker
     assert phases == ["Rendering frames"]
-    (frames2, attrs2, _), (sum2, _, _) = result2
+    (frames2, _, _), (sum2, _, _) = result2
     assert frames2.shape == (2, 32 * 4, 32 * 4)
     assert sum2.shape == (32 * 4, 32 * 4)
     # Re-render must not have replaced the cached SFW results.
@@ -268,27 +262,13 @@ def test_backend_choice_enabled_when_ceres_present(make_napari_viewer, monkeypat
 
 def test_widget_propagates_source_transform(make_napari_viewer):
     """Output layers must carry the source layer's scale/translate so overlays align."""
-    from sfw._napari._widget import reconstruct
-
     viewer = make_napari_viewer()
     layer = viewer.add_image(_synth_stack(), name="synth")
     # Time scale 2.0, spatial scale 0.5 each, with a non-zero spatial translate.
     layer.scale = (2.0, 0.5, 0.5)
     layer.translate = (0.0, 10.0, 20.0)
 
-    result, _, _ = _drain(
-        reconstruct(
-            image=layer,
-            sigma=1.5 / 32,
-            lambda_scale=1e-3,
-            max_spikes=10,
-            n_frames=None,
-            q=2,
-            render_sigma_factor=4.0,
-            backend="cpp",
-            state=None,
-        )
-    )
+    result, _, _ = _reconstruct_synth(layer)
     (_, frames_attrs, _), (_, sum_attrs, _) = result
 
     assert frames_attrs["scale"] == (2.0, 0.25, 0.25)

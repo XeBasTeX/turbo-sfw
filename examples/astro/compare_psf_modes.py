@@ -1,4 +1,3 @@
-# -*- coding: utf-8 -*-
 """Compare three reconstructions of the same crop:
 
   1. **Gaussian** — fitted-Gaussian σ (the approximation);

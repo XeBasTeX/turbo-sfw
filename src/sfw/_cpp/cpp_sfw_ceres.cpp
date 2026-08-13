@@ -52,8 +52,9 @@ inline std::optional<Mat<T>> psf_to_mat(const py::object &psf_obj) {
   if (psf_obj.is_none()) {
     return std::nullopt;
   }
-  auto arr = py::cast<py::array_t<T, py::array::c_style | py::array::forcecast>>(
-      psf_obj);
+  auto arr =
+      py::cast<py::array_t<T, py::array::c_style | py::array::forcecast>>(
+          psf_obj);
   auto buf = arr.request();
   if (buf.ndim != 2) {
     throw std::invalid_argument("psf must be a 2D array");
@@ -62,7 +63,8 @@ inline std::optional<Mat<T>> psf_to_mat(const py::object &psf_obj) {
       Eigen::Matrix<T, Eigen::Dynamic, Eigen::Dynamic, Eigen::RowMajor>;
   int kh = static_cast<int>(buf.shape[0]);
   int kw = static_cast<int>(buf.shape[1]);
-  return Mat<T>(Eigen::Map<const RMat>(static_cast<const T *>(buf.ptr), kh, kw));
+  return Mat<T>(
+      Eigen::Map<const RMat>(static_cast<const T *>(buf.ptr), kh, kw));
 }
 
 // ── Ceres FirstOrderFunction wrappers ────────────────────────────────────────
@@ -79,7 +81,9 @@ struct ConvexFunction : public ceres::FirstOrderFunction {
   int K;
   bool l1_abs;
 
-  int NumParameters() const override { return K; }
+  [[nodiscard]] int NumParameters() const override {
+    return K;
+  }
 
   bool Evaluate(const double *parameters, double *cost,
                 double *gradient) const override {
@@ -101,16 +105,19 @@ struct JointFunction : public ceres::FirstOrderFunction {
   const ForwardModel<T> *model_ptr;
   bool l1_abs;
 
-  int NumParameters() const override { return 3 * K; }
+  [[nodiscard]] int NumParameters() const override {
+    return 3 * K;
+  }
 
   bool Evaluate(const double *parameters, double *cost,
                 double *gradient) const override {
-    Eigen::Map<const Vec<T>> params(parameters, 3 * K);
+    const Eigen::Index parameter_count = static_cast<Eigen::Index>(3) * K;
+    Eigen::Map<const Vec<T>> params(parameters, parameter_count);
     auto [L, g] = loss_grad_joint<T>(params, K, *acq_f_ptr, lam, *model_ptr,
                                      l1_abs, gradient != nullptr);
     *cost = L;
     if (gradient != nullptr) {
-      Eigen::Map<Vec<T>>(gradient, 3 * K) = g;
+      Eigen::Map<Vec<T>>(gradient, parameter_count) = g;
     }
     return true;
   }
@@ -178,7 +185,7 @@ SFWResult run_sfw_ceres(const Mat<T> &acq, int Ny, int Nx, int nIter,
     fn->acq_f_ptr = &acq_f;
     fn->lam = regul;
     fn->model_ptr = &model;
-    fn->K = (int)a.size();
+    fn->K = static_cast<int>(a.size());
     fn->l1_abs = l1_abs;
     ceres::GradientProblem problem(fn.release());
     ceres::GradientProblemSolver::Summary summary;
@@ -209,55 +216,61 @@ SFWResult run_sfw_ceres(const Mat<T> &acq, int Ny, int Nx, int nIter,
 // the amplitudes only, positions fixed.  Same objective/solver as solve_convex
 // inside run_sfw_ceres.
 
-std::pair<Vec<T>, double>
-optimize_amp_ceres(const Mat<T> &acq, const Mat<T> &x, int Ny, int Nx,
-                   double regul, double gauche, double droit, double sigma,
-                   int lbfgs_maxiter, int lbfgs_memory,
-                   ceres::LineSearchInterpolationType interp, bool l1_abs,
-                   bool nonneg, const Vec<T> *a0,
-                   const Mat<T> *custom_psf = nullptr) {
+std::pair<Vec<T>, double> optimize_amp_ceres(
+    const Mat<T> &acq, const Mat<T> &x, int Ny, int Nx, double regul,
+    double gauche, double droit, double sigma, int lbfgs_maxiter,
+    int lbfgs_memory, ceres::LineSearchInterpolationType interp, bool l1_abs,
+    bool nonneg, const Vec<T> *a0, const Mat<T> *custom_psf = nullptr) {
   ForwardModel<T> model =
       get_model<T>(Ny, Nx, gauche, droit, sigma, custom_psf);
   const MatC<T> acq_f = model.rfft(acq);
   const int K = static_cast<int>(x.rows());
 
-  Vec<T> a = (a0 != nullptr) ? *a0 : Vec<T>::Ones(K);
-  if (K > 0 && lbfgs_maxiter > 0) {
+  auto solve = [&](const Mat<T> &xs, Vec<T> &as) {
+    if (as.size() == 0 || lbfgs_maxiter <= 0) {
+      return;
+    }
     const auto solver_opts =
         make_ceres_options(lbfgs_maxiter, lbfgs_memory, interp);
     auto fn = std::make_unique<ConvexFunction>();
-    fn->x_ptr = &x;
+    fn->x_ptr = &xs;
     fn->acq_f_ptr = &acq_f;
     fn->lam = regul;
     fn->model_ptr = &model;
-    fn->K = K;
+    fn->K = static_cast<int>(as.size());
     fn->l1_abs = l1_abs;
     ceres::GradientProblem problem(fn.release());
     ceres::GradientProblemSolver::Summary summary;
-    ceres::Solve(solver_opts, problem, a.data(), &summary);
-  }
+    ceres::Solve(solver_opts, problem, as.data(), &summary);
+  };
+
+  Vec<T> a = (a0 != nullptr) ? *a0 : Vec<T>::Ones(K);
+  solve(x, a);
   if (nonneg) {
-    a = a.cwiseMax(T(0));
+    nonneg_refit<T>(a, x, solve);
   }
-  double loss =
-      double(loss_grad_a<T>(a, x, acq_f, regul, model, l1_abs, false).first);
+  double loss = static_cast<double>(
+      loss_grad_a<T>(a, x, acq_f, regul, model, l1_abs, false).first);
   return {a, loss};
 }
 
 // ── Single-frame numpy wrapper ───────────────────────────────────────────────
 
-SFWResult run_sfw_impl(py::array_t<double> acquis_np, double regul, int nIter,
-                       double gauche, double droit, double sigma,
-                       int lbfgs_maxiter, int lbfgs_memory, double tol,
-                       double merge_dist,
-                       const std::string &line_search_interpolation,
-                       bool l1_abs, const Mat<T> *custom_psf = nullptr) {
+// `c_style | forcecast` is load-bearing: without it a strided or F-ordered
+// array is accepted as-is and the Eigen::Map below reads Ny*Nx contiguous
+// elements from the parent buffer, silently ignoring its strides.
+SFWResult run_sfw_impl(
+    py::array_t<double, py::array::c_style | py::array::forcecast> acquis_np,
+    double regul, int nIter, double gauche, double droit, double sigma,
+    int lbfgs_maxiter, int lbfgs_memory, double tol, double merge_dist,
+    const std::string &line_search_interpolation, bool l1_abs,
+    const Mat<T> *custom_psf = nullptr) {
   auto buf = acquis_np.request();
   if (buf.ndim != 2) {
     throw std::invalid_argument("acquis must be 2D");
   }
-  int Ny = (int)buf.shape[0];
-  int Nx = (int)buf.shape[1];
+  int Ny = static_cast<int>(buf.shape[0]);
+  int Nx = static_cast<int>(buf.shape[1]);
   if (Ny % 2 != 0 || Nx % 2 != 0) {
     throw std::invalid_argument("Ny and Nx must be even");
   }
@@ -268,6 +281,8 @@ SFWResult run_sfw_impl(py::array_t<double> acquis_np, double regul, int nIter,
       Eigen::Matrix<double, Eigen::Dynamic, Eigen::Dynamic, Eigen::RowMajor>;
   Mat<T> acq =
       Eigen::Map<const RMat>(static_cast<const double *>(buf.ptr), Ny, Nx);
+  validate_solver_inputs<T>(acq, regul, nIter, gauche, droit, sigma,
+                            lbfgs_maxiter, tol, merge_dist);
 
   py::gil_scoped_release release;
   return run_sfw_ceres(acq, Ny, Nx, nIter, regul, gauche, droit, sigma,
@@ -277,13 +292,13 @@ SFWResult run_sfw_impl(py::array_t<double> acquis_np, double regul, int nIter,
 
 // ── Amplitude-only convex solve: numpy wrapper + dispatcher ──────────────────
 
-py::object optimize_amplitudes(py::array_t<double> acquis_np,
-                               py::array_t<double> x_np, double regul,
-                               const py::object &a0_obj, double gauche,
-                               double droit, double sigma, int lbfgs_maxiter,
-                               int lbfgs_memory, const std::string &dtype,
-                               const std::string &line_search_interpolation,
-                               bool l1_abs, bool nonneg, const py::object &psf) {
+py::object optimize_amplitudes(
+    py::array_t<double, py::array::c_style | py::array::forcecast> acquis_np,
+    py::array_t<double, py::array::c_style | py::array::forcecast> x_np,
+    double regul, const py::object &a0_obj, double gauche, double droit,
+    double sigma, int lbfgs_maxiter, int lbfgs_memory, const std::string &dtype,
+    const std::string &line_search_interpolation, bool l1_abs, bool nonneg,
+    const py::object &psf) {
   if (dtype != "float64" && dtype != "f64" && dtype != "double") {
     throw std::invalid_argument("_cpp_sfw_ceres only supports float64 (Ceres "
                                 "GradientProblem is double-only)");
@@ -314,6 +329,9 @@ py::object optimize_amplitudes(py::array_t<double> acquis_np,
       Eigen::Map<const RMat>(static_cast<const double *>(buf.ptr), Ny, Nx);
   Mat<T> x =
       Eigen::Map<const RMat>(static_cast<const double *>(xbuf.ptr), K, 2);
+  validate_solver_inputs<T>(acq, regul, 0, gauche, droit, sigma, lbfgs_maxiter,
+                            0.0, -1.0, true);
+  validate_amp_inputs<T>(x, Ny, Nx, gauche, droit, sigma);
 
   Vec<T> a0;
   const Vec<T> *a0_ptr = nullptr;
@@ -346,28 +364,31 @@ py::object optimize_amplitudes(py::array_t<double> acquis_np,
 
 // ── Parallel batch (std::thread, float64 only) ───────────────────────────────
 
-std::vector<SFWResult>
-run_sfw_batch(py::array_t<double> batch_np, py::array_t<double> reguls_np,
-              int nIter, double gauche, double droit, double sigma,
-              int lbfgs_maxiter, int lbfgs_memory, double tol,
-              double merge_dist, int n_threads,
-              const std::string &line_search_interpolation, bool l1_abs,
-              const py::object &psf) {
+// Both arrays take `c_style | forcecast` so an F-ordered stack or a strided
+// `reguls` slice is materialised C-contiguous instead of being reinterpreted
+// through the raw pointers below.
+std::vector<SFWResult> run_sfw_batch(
+    py::array_t<double, py::array::c_style | py::array::forcecast> batch_np,
+    py::array_t<double, py::array::c_style | py::array::forcecast> reguls_np,
+    int nIter, double gauche, double droit, double sigma, int lbfgs_maxiter,
+    int lbfgs_memory, double tol, double merge_dist, int n_threads,
+    const std::string &line_search_interpolation, bool l1_abs,
+    const py::object &psf) {
   auto psf_mat = psf_to_mat(psf); // one shared PSF for the batch
   const Mat<T> *psf_ptr = psf_mat ? &*psf_mat : nullptr;
   auto bbuf = batch_np.request();
   if (bbuf.ndim != 3) {
     throw std::invalid_argument("batch must be 3-D (n_frames, Ny, Nx)");
   }
-  int n_frames = (int)bbuf.shape[0];
-  int Ny = (int)bbuf.shape[1];
-  int Nx = (int)bbuf.shape[2];
+  int n_frames = static_cast<int>(bbuf.shape[0]);
+  int Ny = static_cast<int>(bbuf.shape[1]);
+  int Nx = static_cast<int>(bbuf.shape[2]);
   if (Ny % 2 != 0 || Nx % 2 != 0) {
     throw std::invalid_argument("Ny and Nx must be even");
   }
 
   auto rbuf = reguls_np.request();
-  if (rbuf.ndim != 1 || (int)rbuf.shape[0] != n_frames) {
+  if (rbuf.ndim != 1 || static_cast<int>(rbuf.shape[0]) != n_frames) {
     throw std::invalid_argument("reguls must be 1-D with length == n_frames");
   }
 
@@ -381,9 +402,13 @@ run_sfw_batch(py::array_t<double> batch_np, py::array_t<double> reguls_np,
       static_cast<std::ptrdiff_t>(Ny) * static_cast<std::ptrdiff_t>(Nx);
   for (int i = 0; i < n_frames; i++) {
     frames[i] = Eigen::Map<const RMat>(
-        batch_ptr + ((std::ptrdiff_t)i * frame_stride), Ny, Nx);
+        batch_ptr + (static_cast<std::ptrdiff_t>(i) * frame_stride), Ny, Nx);
   }
   std::vector<double> reguls(reguls_ptr, reguls_ptr + n_frames);
+  for (int i = 0; i < n_frames; i++) {
+    validate_solver_inputs<T>(frames[i], reguls[i], nIter, gauche, droit, sigma,
+                              lbfgs_maxiter, tol, merge_dist);
+  }
 
   const auto interp = parse_interp(line_search_interpolation);
 
@@ -400,9 +425,9 @@ run_sfw_batch(py::array_t<double> batch_np, py::array_t<double> reguls_np,
 // The math lives in cpp_sfw_common.hpp (render_splat_batch_raw); this thin
 // wrapper allocates the numpy buffer over this module's local SFWResult type.
 
-py::array render_splat_batch(const std::vector<SFWResult> &results,
-                             int N_out_y, int N_out_x, double gauche,
-                             double droit, double sigma, int n_threads,
+py::array render_splat_batch(const std::vector<SFWResult> &results, int N_out_y,
+                             int N_out_x, double gauche, double droit,
+                             double sigma, int n_threads,
                              double radius_sigmas) {
   if (N_out_y <= 0 || N_out_x <= 0) {
     throw std::invalid_argument("N_out_y and N_out_x must be > 0");
@@ -443,10 +468,11 @@ SFWResult run_sfw(py::object acquis_obj, double regul, int nIter, double gauche,
                                 "GradientProblem is double-only)");
   }
   auto k = psf_to_mat(psf);
-  return run_sfw_impl(py::cast<py::array_t<double>>(acquis_obj), regul, nIter,
-                      gauche, droit, sigma, lbfgs_maxiter, lbfgs_memory, tol,
-                      merge_dist, line_search_interpolation, l1_abs,
-                      k ? &*k : nullptr);
+  return run_sfw_impl(
+      py::cast<py::array_t<double, py::array::c_style | py::array::forcecast>>(
+          acquis_obj),
+      regul, nIter, gauche, droit, sigma, lbfgs_maxiter, lbfgs_memory, tol,
+      merge_dist, line_search_interpolation, l1_abs, k ? &*k : nullptr);
 }
 
 // ── pybind11 module ──────────────────────────────────────────────────────────
@@ -502,16 +528,23 @@ PYBIND11_MODULE(_cpp_sfw_ceres, m) {
       py::arg("dtype") = "float64",
       py::arg("line_search_interpolation") = "CUBIC", py::arg("l1_abs") = true,
       py::arg("nonneg") = false, py::arg("psf") = py::none(),
-      "Optimise amplitudes only, with positions fixed (the SFW convex step).\n\n"
+      "Optimise amplitudes only, with positions fixed (the SFW convex "
+      "step).\n\n"
       "Minimises L(a) = 0.5*||phi(a,x) - acquis||^2 + regul*||a||_1 over the\n"
       "amplitudes a, holding the positions x fixed. float64 only.\n\n"
       "acquis : (Ny, Nx) float64 numpy array; Ny, Nx even\n"
       "x      : (K, 2) positions (col 0 = y/row, col 1 = x/col)\n"
       "regul  : L1 regularisation weight lambda\n"
       "a0     : optional (K,) initial amplitudes (default: all ones)\n"
-      "nonneg : if True, clamp negative amplitudes to 0 after the solve\n"
+      "nonneg : if True, constrain a >= 0. Negative amplitudes are dropped "
+      "and\n"
+      "         the survivors refit, so the result is the minimiser over\n"
+      "         {a >= 0}, not a clamp of the free solution\n"
       "line_search_interpolation / l1_abs / psf: see run_sfw.\n\n"
-      "Returns a tuple (a, loss): a is a (K,) float64 numpy array of optimised\n"
+      "Raises ValueError if droit <= gauche, sigma <= 0, or any position in x\n"
+      "lies outside the grid.\n\n"
+      "Returns a tuple (a, loss): a is a (K,) float64 numpy array of "
+      "optimised\n"
       "amplitudes; loss is the final objective value.");
 
   m.def(

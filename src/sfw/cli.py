@@ -8,7 +8,7 @@ Usage::
 Defaults to the C++ (cppoptlib) backend. The output ``.npz`` contains:
 
     a         (M,)   amplitudes (concatenated over frames)
-    x         (M,2)  positions (in [gauche, droit])
+    x         (M,2)  positions, in the grid units set by --origin/--pitch
     frame_idx (M,)   per-spike source frame index
 """
 
@@ -22,6 +22,7 @@ from pathlib import Path
 import numpy as np
 
 from sfw.background import estimate_background
+from sfw.grid import Grid
 from sfw.psf import estimate_psf_sigma
 
 
@@ -36,15 +37,25 @@ def _build_parser() -> argparse.ArgumentParser:
         "--sigma",
         type=float,
         default=None,
-        help="PSF sigma (normalised, in [gauche,droit] units). "
-        "If omitted, estimated from the first 10 frames via estimate_psf_sigma.",
+        help="PSF sigma in grid units. If omitted, estimated from the first 10 "
+        "frames via estimate_psf_sigma and converted with the grid pitch.",
     )
     p.add_argument(
-        "--gauche", type=float, default=0.0, help="Left domain bound (default 0.0)."
+        "--origin",
+        type=float,
+        default=0.0,
+        help="Physical coordinate of pixel 0 on both axes (default 0.0).",
     )
     p.add_argument(
-        "--droit", type=float, default=1.0, help="Right domain bound (default 1.0)."
+        "--pitch",
+        type=float,
+        default=None,
+        help="Physical units per pixel (e.g. nm/px). Default: 1/(Nx-1), i.e. the "
+        "normalised [0,1] domain.",
     )
+    # Deprecated aliases for --origin/--pitch; hidden from --help.
+    p.add_argument("--gauche", type=float, default=None, help=argparse.SUPPRESS)
+    p.add_argument("--droit", type=float, default=None, help=argparse.SUPPRESS)
     p.add_argument(
         "--lambda-scale",
         type=float,
@@ -75,13 +86,22 @@ def _build_parser() -> argparse.ArgumentParser:
         default=0,
         help="Threads for the cpp/ceres batch runner (0 = hardware concurrency).",
     )
+    p.add_argument(
+        "--batch-size",
+        type=int,
+        default=32,
+        help="Frames materialised per reconstruction batch (default: 32).",
+    )
     return p
 
 
 def _load_stack(path: Path) -> np.ndarray:
     import tifffile
 
-    stack = tifffile.imread(str(path)).astype(np.float32)
+    try:
+        stack = tifffile.memmap(str(path))
+    except (OSError, ValueError, tifffile.TiffFileError):
+        stack = tifffile.imread(str(path))
     if stack.ndim == 2:
         stack = stack[None]
     elif stack.ndim != 3:
@@ -97,18 +117,33 @@ def _per_frame_reguls(frames: np.ndarray, lambda_scale: float) -> np.ndarray:
     return reguls
 
 
-def _resolve_sigma(stack: np.ndarray, sigma_arg: float | None) -> float:
+def _resolve_grid(stack: np.ndarray, args: argparse.Namespace) -> Grid:
+    """Build the Grid from --origin/--pitch, or the deprecated --gauche/--droit."""
+    Nx = stack.shape[2]
+    if args.gauche is not None or args.droit is not None:
+        if args.pitch is not None:
+            raise SystemExit("ERROR: --pitch conflicts with --gauche/--droit.")
+        print(
+            "[!] --gauche/--droit are deprecated; use --origin/--pitch",
+            file=sys.stderr,
+        )
+        gauche = 0.0 if args.gauche is None else args.gauche
+        droit = 1.0 if args.droit is None else args.droit
+        return Grid.from_bounds(gauche, droit, Nx)
+    if args.pitch is None:
+        return Grid.from_bounds(args.origin, args.origin + 1.0, Nx)
+    return Grid(origin=args.origin, pitch=args.pitch)
+
+
+def _resolve_sigma(frames: np.ndarray, sigma_arg: float | None, grid: Grid) -> float:
     if sigma_arg is not None:
         return float(sigma_arg)
-    # Pixel pitch is isotropic: the column (x) axis defines the normalisation,
-    # so we normalise pixel σ by Nx. The row axis inherits the same pitch.
-    Nx = stack.shape[2]
-    sigma_px = estimate_psf_sigma(list(stack[: min(10, len(stack))]))
+    sigma_px = estimate_psf_sigma(list(frames[: min(10, len(frames))]))
     if sigma_px is None:
         raise SystemExit(
             "ERROR: could not estimate PSF sigma from data. Pass --sigma explicitly."
         )
-    return float(sigma_px) / Nx
+    return grid.sigma_from_px(sigma_px, frames.shape[2])
 
 
 def _run_cpp(frames, reguls, *, backend, sigma, gauche, droit, max_spikes, n_threads):
@@ -116,9 +151,11 @@ def _run_cpp(frames, reguls, *, backend, sigma, gauche, droit, max_spikes, n_thr
         from sfw import _cpp_sfw as ext
     else:
         from sfw import _cpp_sfw_ceres as ext
+    # order="C": astype defaults to order="K", which preserves an F-ordered
+    # stack; the extension would then have to copy it back to C order itself.
     results = ext.run_sfw_batch(
-        frames.astype(np.float64),
-        reguls.astype(np.float64),
+        frames.astype(np.float64, order="C"),
+        reguls.astype(np.float64, order="C"),
         max_spikes,
         gauche,
         droit,
@@ -126,6 +163,13 @@ def _run_cpp(frames, reguls, *, backend, sigma, gauche, droit, max_spikes, n_thr
         n_threads=n_threads,
     )
     return [(np.asarray(r.a), np.asarray(r.x)) for r in results]
+
+
+def _frame_batches(stack: np.ndarray, batch_size: int, scale: float):
+    """Yield float32-normalised stack views in bounded frame batches."""
+    for start in range(0, len(stack), batch_size):
+        stop = min(start + batch_size, len(stack))
+        yield start, np.asarray(stack[start:stop], dtype=np.float32) / scale
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -137,47 +181,62 @@ def main(argv: list[str] | None = None) -> int:
 
     print(f"[+] Loading {args.input}")
     stack = _load_stack(args.input)
-    stack /= max(stack.max(), 1e-12)
     if args.n_frames is not None:
         stack = stack[: args.n_frames]
+    if len(stack) == 0:
+        raise SystemExit("ERROR: input contains no frames after --n-frames selection.")
+    if args.batch_size <= 0:
+        raise SystemExit("ERROR: --batch-size must be > 0.")
+    scale = max(float(np.max(stack)), 1e-12)
     print(f"    {len(stack)} frames, {stack.shape[1]}x{stack.shape[2]}")
 
-    sigma = _resolve_sigma(stack, args.sigma)
-    print(f"[+] Sigma = {sigma:.4f} (normalised)")
+    grid = _resolve_grid(stack, args)
+    sigma_sample = np.asarray(stack[: min(10, len(stack))], dtype=np.float32) / scale
+    sigma = _resolve_sigma(sigma_sample, args.sigma, grid)
+    print(f"[+] Grid origin = {grid.origin:g}, pitch = {grid.pitch:g}")
+    print(f"[+] Sigma = {sigma:.4f} (grid units)")
 
-    print("[+] Estimating per-frame background / noise")
-    reguls = _per_frame_reguls(stack, args.lambda_scale)
     print(
-        f"    lambda range: [{reguls.min():.2e}, {reguls.max():.2e}]"
-        f"  mean = {reguls.mean():.2e}"
+        f"[+] Reconstructing with backend = {args.backend} "
+        f"in batches of {args.batch_size}"
     )
-
-    print(f"[+] Reconstructing with backend = {args.backend}")
     t0 = time.time()
-    per_frame = _run_cpp(
-        stack,
-        reguls,
-        backend=args.backend,
-        sigma=sigma,
-        gauche=args.gauche,
-        droit=args.droit,
-        max_spikes=args.max_spikes,
-        n_threads=args.n_threads,
-    )
-    elapsed = time.time() - t0
-    print(f"[+] Reconstruction done in {elapsed:.1f} s")
-
     a_chunks: list[np.ndarray] = []
     x_chunks: list[np.ndarray] = []
     idx_chunks: list[np.ndarray] = []
-    for i, (a, x) in enumerate(per_frame):
-        if a is None or len(a) == 0:
-            continue
-        a32 = a.astype(np.float32).reshape(-1)
-        x32 = x.astype(np.float32).reshape(-1, 2)
-        a_chunks.append(a32)
-        x_chunks.append(x32)
-        idx_chunks.append(np.full(len(a32), i, dtype=np.int32))
+    regul_min = float("inf")
+    regul_max = float("-inf")
+    regul_sum = 0.0
+    regul_count = 0
+    for start, frames in _frame_batches(stack, args.batch_size, scale):
+        reguls = _per_frame_reguls(frames, args.lambda_scale)
+        regul_min = min(regul_min, float(reguls.min()))
+        regul_max = max(regul_max, float(reguls.max()))
+        regul_sum += float(reguls.sum())
+        regul_count += len(reguls)
+        per_frame = _run_cpp(
+            frames,
+            reguls,
+            backend=args.backend,
+            sigma=sigma,
+            **grid.as_kwargs(stack.shape[2]),
+            max_spikes=args.max_spikes,
+            n_threads=args.n_threads,
+        )
+        for i, (a, x) in enumerate(per_frame, start=start):
+            if a is None or len(a) == 0:
+                continue
+            a32 = a.astype(np.float32).reshape(-1)
+            x32 = x.astype(np.float32).reshape(-1, 2)
+            a_chunks.append(a32)
+            x_chunks.append(x32)
+            idx_chunks.append(np.full(len(a32), i, dtype=np.int32))
+    elapsed = time.time() - t0
+    print(
+        f"    lambda range: [{regul_min:.2e}, {regul_max:.2e}]"
+        f"  mean = {regul_sum / regul_count:.2e}"
+    )
+    print(f"[+] Reconstruction done in {elapsed:.1f} s")
 
     if a_chunks:
         a_out = np.concatenate(a_chunks)

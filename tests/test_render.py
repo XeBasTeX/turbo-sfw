@@ -12,6 +12,7 @@ matplotlib.use("Agg")  # headless backend for plot_overlay tests
 
 import matplotlib.pyplot as plt
 import numpy as np
+import pytest
 
 from sfw.render import (
     gaussian_image,
@@ -19,7 +20,6 @@ from sfw.render import (
     plot_overlay,
     save_super_resolved,
 )
-
 
 # ── gaussian_image ──────────────────────────────────────────────────────────
 
@@ -51,6 +51,34 @@ def test_multispike_sums_individual_contributions():
     img = gaussian_image(a, x, N=64, sigma=0.05)
     # Sum of three unit-amplitude normalised Gaussians ≈ 3.0.
     assert abs(img.sum() - 3.0) < 1e-3
+
+
+def test_undersampled_gaussian_preserves_interior_mass():
+    """Discrete, not continuous, normalisation is needed for sharp renders."""
+    img = gaussian_image(np.array([1.0]), np.array([[0.5, 0.5]]), N=64, sigma=0.005)
+    assert img.sum() == pytest.approx(1.0, abs=1e-6)
+
+
+def test_edge_gaussian_loses_only_off_frame_flux():
+    center = gaussian_image(np.array([1.0]), np.array([[0.5, 0.5]]), N=64, sigma=0.03)
+    edge = gaussian_image(np.array([1.0]), np.array([[0.0, 0.0]]), N=64, sigma=0.03)
+    assert center.sum() == pytest.approx(1.0, abs=1e-6)
+    # Pixel-centred sampling includes the PSF peak at the corner, so this is
+    # above the continuous 1/4 limit but still strictly loses off-frame flux.
+    assert 0.35 < edge.sum() < 0.38
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"N": 0, "sigma": 0.05},
+        {"N": 32, "sigma": 0.0},
+        {"N": 32, "sigma": 0.05, "extent": (1.0, 0.0)},
+    ],
+)
+def test_gaussian_image_rejects_invalid_geometry(kwargs):
+    with pytest.raises(ValueError):
+        gaussian_image(np.array([1.0]), np.array([[0.5, 0.5]]), **kwargs)
 
 
 def test_rectangular_output():

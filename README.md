@@ -59,8 +59,9 @@ and `frame_idx` (per-spike source frame).
 import sfw
 from sfw import render
 
-# Per-frame solver, C++ backend (Ny, Nx = frame shape; pass Ny == Nx for square)
-run = sfw.create_runner(Ny=256, Nx=256, gauche=0.0, droit=1.0, sigma=0.015, backend="cpp")
+# Per-frame solver, C++ backend. Grid = physical domain (origin + pixel pitch);
+# the frame shape is read from the acquisition at call time.
+run = sfw.create_runner(sfw.Grid.unit(Nx=256), sigma=0.015, backend="cpp")
 result = run(acquisition, regul=1e-3)
 # result.a, result.x, result.n_spikes, result.energy, ...
 
@@ -81,13 +82,13 @@ import numpy as np
 import sfw
 from sfw import render
 
-Ny, Nx = acquisition.shape           # (rows, cols), e.g. 128 x 256
-run = sfw.create_runner(Ny, Nx, gauche=0.0, droit=1.0, sigma=0.01, backend="cpp")
+Ny, Nx = acquisition.shape  # (rows, cols), e.g. 128 x 256
+run = sfw.create_runner(sfw.Grid.unit(Nx), sigma=0.01, backend="cpp")
 result = run(acquisition, regul=1e-3)
 
 # result.x columns are [y, x]; convert to pixels with the correct per-axis scale:
 pos = np.array(result.x).reshape(result.n_spikes, 2)
-rows, cols = render.measure_to_pixels(pos, Ny, Nx)   # handles the [0, Ny/Nx] y-domain
+rows, cols = render.measure_to_pixels(pos, Ny, Nx)  # handles the [0, Ny/Nx] y-domain
 
 # Render at the native aspect ratio (N = width, N_y = height):
 img = render.gaussian_image(result.a, result.x, N=4 * Nx, sigma=0.0025, N_y=4 * Ny)
@@ -106,10 +107,10 @@ moving/merging spikes or for warm-starting.
 import numpy as np
 import sfw
 
-opt = sfw.create_amplitude_optimizer(Ny, Nx, gauche=0.0, droit=1.0, sigma=0.01, backend="cpp")
+opt = sfw.create_amplitude_optimizer(sfw.Grid.unit(Nx), sigma=0.01, backend="cpp")
 
-x = np.array([[0.40, 0.60], [0.25, 0.30]])   # (K, 2), columns [y, x]
-a, loss = opt(acquisition, x, regul=1e-3)     # a: (K,) amplitudes; loss: final objective
+x = np.array([[0.40, 0.60], [0.25, 0.30]])  # (K, 2), columns [y, x]
+a, loss = opt(acquisition, x, regul=1e-3)  # a: (K,) amplitudes; loss: final objective
 # opt(acquisition, x, regul, a0=my_init)      # optional warm start (default: ones)
 ```
 
@@ -137,12 +138,14 @@ instrument PSF** instead of an isotropic Gaussian.
 import sfw
 from sfw import astro
 
-img = astro.load_fits_image("crop.fits")          # FITS → normalised array
-kernel = astro.jwst_psf_stpsf("F444W")            # real NIRCam PSF (via stpsf/WebbPSF)
+img = astro.load_fits_image("crop.fits")  # FITS → normalised array
+kernel = astro.jwst_psf_stpsf("F444W")  # real NIRCam PSF (via stpsf/WebbPSF)
 # kernel = astro.jwst_psf_from_fits("PSF_F444W.fits")   # or an empirical FITS PSF
 
 # Reconstruct with the true PSF (C++ backends only):
-run = sfw.create_runner(*img.shape, 0.0, 1.0, sigma=0.01, backend="cpp", psf=kernel)
+run = sfw.create_runner(
+    sfw.Grid.unit(img.shape[1]), sigma=0.01, backend="cpp", psf=kernel
+)
 result = run(img, regul=8e-2)
 ```
 
@@ -183,13 +186,21 @@ Ny, Nx = img.shape
 # for the PSF there. (Use the FITS WCS for a real frame; here a linear span.)
 det_r0, det_r1, det_c0, det_c1 = 0, 2048, 0, 2048
 
-def psf_at(row, col):
-    det = (det_c0 + col / Nx * (det_c1 - det_c0),   # stpsf wants (x=col, y=row)
-           det_r0 + row / Ny * (det_r1 - det_r0))
-    return astro.prepare_psf_kernel(astro.jwst_psf_stpsf("F444W", detector_position=det), size=41)
 
-fr = astro.run_field_dependent(img, psf_fn=psf_at, regul=8e-2, n_patch=(2, 2), overlap=16)
-residual = img - astro.field_model_psf(fr, Ny, Nx)   # fr.a, fr.x (pixels), fr.n_spikes
+def psf_at(row, col):
+    det = (
+        det_c0 + col / Nx * (det_c1 - det_c0),  # stpsf wants (x=col, y=row)
+        det_r0 + row / Ny * (det_r1 - det_r0),
+    )
+    return astro.prepare_psf_kernel(
+        astro.jwst_psf_stpsf("F444W", detector_position=det), size=41
+    )
+
+
+fr = astro.run_field_dependent(
+    img, psf_fn=psf_at, regul=8e-2, n_patch=(2, 2), overlap=16
+)
+residual = img - astro.field_model_psf(fr, Ny, Nx)  # fr.a, fr.x (pixels), fr.n_spikes
 ```
 
 The cheaper Gaussian variant takes `sigma_px_fn=(row, col) -> σ_pixels` instead

@@ -2,65 +2,102 @@
 # scikit-build-core; `make build` performs an editable install that compiles
 # both extensions in place. Run `make help` to list targets.
 
-CLANG_TIDY ?= /opt/homebrew/opt/llvm/bin/clang-tidy
+CLANG_TIDY ?= $(shell if command -v clang-tidy >/dev/null 2>&1; then command -v clang-tidy; elif command -v brew >/dev/null 2>&1 && test -x "$$(brew --prefix llvm)/bin/clang-tidy"; then echo "$$(brew --prefix llvm)/bin/clang-tidy"; else echo clang-tidy; fi)
+CLANG_FORMAT ?= $(shell if command -v clang-format >/dev/null 2>&1; then command -v clang-format; elif command -v brew >/dev/null 2>&1 && test -x "$$(brew --prefix llvm)/bin/clang-format"; then echo "$$(brew --prefix llvm)/bin/clang-format"; else echo clang-format; fi)
+CLANG_TIDY_EXTRA_ARGS ?= $(shell if test "$$(uname -s)" = Darwin && command -v xcrun >/dev/null 2>&1; then printf '%s %s' --extra-arg=-isysroot "--extra-arg=$$(xcrun --show-sdk-path)"; fi)
+CMAKE ?= cmake
+CLANG_TOOLS_BUILD_DIR ?= build/clang-tools
+UV_CACHE_DIR ?= .uv-cache
+# Keep every uv invocation self-contained.  This avoids permission issues with
+# per-user caches in sandboxed CI and makes the override above effective for
+# format, lint, test, and build targets as well as the clang tooling helpers.
+export UV_CACHE_DIR
+# clang-tidy needs pybind11's CMake package.  Add only that direct tooling
+# dependency so `make tidy` works after a plain checkout without pulling the
+# entire (Napari-heavy) dev extra into the project environment.
+SFW_PYTHON ?= $(shell UV_CACHE_DIR=$(UV_CACHE_DIR) uv run python -c 'import sys; print(sys.executable)')
+PYBIND11_CMAKE_DIR ?= $(shell UV_CACHE_DIR=$(UV_CACHE_DIR) uv run --with pybind11 python -m pybind11 --cmakedir)
 
-# Mirror the include paths from CMakeLists.txt / .clangd so clang-tidy
-# parses the sources the same way the compiler does. `:=` evaluates once.
-PYTHON_INC := $(shell uv run python -c "import sysconfig; print(sysconfig.get_path('include'))")
-PB11_INC   := $(shell uv run python -c "import pybind11; print(pybind11.get_include())")
-EIGEN_INC  := $(shell brew --prefix eigen 2>/dev/null || echo /usr/local)/include/eigen3
-CERES_INC  := $(shell brew --prefix ceres-solver 2>/dev/null || echo /usr/local)/include
-GLOG_INC   := $(shell brew --prefix glog 2>/dev/null || echo /usr/local)/include
-FFTW_INC   := $(shell brew --prefix fftw 2>/dev/null || echo /usr/local)/include
-
-CPPOPTLIB_INC := third_party/cppoptlib/include
 CPP_DIR       := src/sfw/_cpp
-
-TIDY_FLAGS := -std=c++20 \
-              -I$(PYTHON_INC) -I$(PB11_INC) -I$(EIGEN_INC) \
-              -I$(FFTW_INC) -I$(CPPOPTLIB_INC) -DSFW_HAVE_FFTW3 \
-              -Wno-overloaded-virtual -Wno-unused-parameter
-
-TIDY_FLAGS_CERES := $(TIDY_FLAGS) -I$(CERES_INC) -I$(GLOG_INC) -DGLOG_USE_GLOG_EXPORT -I$(CPP_DIR)
-
 CPP_NON_CERES := $(CPP_DIR)/cpp_sfw.cpp
 CPP_CERES     := $(CPP_DIR)/cpp_sfw_ceres.cpp
+CPP_FORMAT_SOURCES := $(CPP_NON_CERES) $(CPP_CERES) $(CPP_DIR)/cpp_sfw_common.hpp \
+                      experiments/benchmark/bench_fft_vs_eigen.cpp
 
-.PHONY: help format lint tidy tidy-fix test build clean copy
+.PHONY: help format format-cpp format-cpp-check lint tidy tidy-ceres tidy-all \
+        tidy-fix tidy-fix-ceres tidy-fix-all clang-tools-configure test test-all \
+        build clean copy
 
 help:
 	@echo "Targets:"
-	@echo "  format    — ruff format + ruff check --fix"
+	@echo "  format    — format Python and project-owned C++ sources"
+	@echo "  format-cpp — apply clang-format to project-owned C++ sources"
+	@echo "  format-cpp-check — verify C++ formatting without editing"
 	@echo "  lint      — ruff check + ty check (no edits)"
-	@echo "  tidy      — clang-tidy on C++ sources (report only)"
-	@echo "  tidy-fix  — clang-tidy --fix (CAREFUL: rewrites files)"
-	@echo "  test      — pytest"
+	@echo "  tidy      — clang-tidy on the core cppoptlib backend (report only)"
+	@echo "  tidy-ceres — clang-tidy on the optional Ceres backend"
+	@echo "  tidy-all  — clang-tidy on both C++ backends"
+	@echo "  tidy-fix  — apply clang-tidy fixes to the core backend (CAREFUL)"
+	@echo "  tidy-fix-all — apply clang-tidy fixes to both backends (CAREFUL)"
+	@echo "  test      — fast pytest suite (excludes GUI and slow integration tests)"
+	@echo "  test-all  — complete pytest suite, including GUI and slow integration tests"
 	@echo "  build     — rebuild both C++ extensions (editable install)"
 	@echo "  clean     — remove built .so files and CMake build dir"
 	@echo "  copy      — sync source tree to the public og-smlm repo"
 	@echo "              (override PUBLIC_DIR= / PUBLIC_REPO=)"
 
 format:
-	uv run ruff format .
-	uv run ruff check . --fix
+	uv run --with ruff ruff format .
+	uv run --with ruff ruff check . --fix
+	$(MAKE) format-cpp
+
+format-cpp:
+	$(CLANG_FORMAT) -i $(CPP_FORMAT_SOURCES)
+
+format-cpp-check:
+	$(CLANG_FORMAT) --dry-run --Werror $(CPP_FORMAT_SOURCES)
 
 lint:
-	uv run ruff check .
-	uv run ty check
+	uv run --with ruff ruff check .
+	uv run --extra dev --extra astro ty check
 
-tidy:
-	$(CLANG_TIDY) $(CPP_NON_CERES) -- $(TIDY_FLAGS) -I$(CPP_DIR)
-	$(CLANG_TIDY) $(CPP_CERES) -- $(TIDY_FLAGS_CERES)
+clang-tools-configure:
+	$(CMAKE) -S . -B $(CLANG_TOOLS_BUILD_DIR) -DCMAKE_BUILD_TYPE=Debug \
+		-DPython_EXECUTABLE="$(SFW_PYTHON)" \
+		-Dpybind11_DIR="$(PYBIND11_CMAKE_DIR)"
 
-tidy-fix:
-	$(CLANG_TIDY) --fix $(CPP_NON_CERES) -- $(TIDY_FLAGS) -I$(CPP_DIR)
-	$(CLANG_TIDY) --fix $(CPP_CERES) -- $(TIDY_FLAGS_CERES)
+tidy: clang-tools-configure
+	$(CLANG_TIDY) --quiet $(CLANG_TIDY_EXTRA_ARGS) -p $(CLANG_TOOLS_BUILD_DIR) $(CPP_NON_CERES)
+
+tidy-ceres: clang-tools-configure
+	@if rg -Fq 'cpp_sfw_ceres.cpp' $(CLANG_TOOLS_BUILD_DIR)/compile_commands.json; then \
+		$(CLANG_TIDY) --quiet $(CLANG_TIDY_EXTRA_ARGS) -p $(CLANG_TOOLS_BUILD_DIR) $(CPP_CERES); \
+	else \
+		echo "Ceres backend is not configured; skipping $(CPP_CERES)"; \
+	fi
+
+tidy-all: tidy tidy-ceres
+
+tidy-fix: clang-tools-configure
+	$(CLANG_TIDY) --fix --quiet $(CLANG_TIDY_EXTRA_ARGS) -p $(CLANG_TOOLS_BUILD_DIR) $(CPP_NON_CERES)
+
+tidy-fix-ceres: clang-tools-configure
+	@if rg -Fq 'cpp_sfw_ceres.cpp' $(CLANG_TOOLS_BUILD_DIR)/compile_commands.json; then \
+		$(CLANG_TIDY) --fix --quiet $(CLANG_TIDY_EXTRA_ARGS) -p $(CLANG_TOOLS_BUILD_DIR) $(CPP_CERES); \
+	else \
+		echo "Ceres backend is not configured; skipping $(CPP_CERES)"; \
+	fi
+
+tidy-fix-all: tidy-fix tidy-fix-ceres
 
 test:
-	KMP_DUPLICATE_LIB_OK=TRUE uv run pytest tests/ -q
+	KMP_DUPLICATE_LIB_OK=TRUE uv run --with pytest --with matplotlib --with astropy --with pydantic pytest tests/ -q -p no:napari -m "not gui and not slow"
+
+test-all:
+	KMP_DUPLICATE_LIB_OK=TRUE uv run --extra dev --extra astro pytest tests/ -q
 
 build:
-	uv pip install --reinstall -e .
+	uv sync --reinstall-package og-smlm
 
 clean:
 	rm -f src/sfw/_cpp_sfw*.so

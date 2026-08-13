@@ -1,4 +1,3 @@
-# -*- coding: utf-8 -*-
 """JWST clump detection with Sliding Frank-Wolfe — port of OPS_tuto_clumps.ipynb.
 
 Adapts the old ``ops-astro`` torch ``offgrid`` notebook onto the packaged C++

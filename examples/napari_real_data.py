@@ -16,8 +16,8 @@ from pathlib import Path
 # is a no-op.
 os.environ.setdefault("KMP_DUPLICATE_LIB_OK", "TRUE")
 
-import napari  # noqa: E402
-import tifffile  # noqa: E402
+import napari
+import tifffile
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 STACK_PATH = REPO_ROOT / "data_smlm" / "real_data_smlm.tif"

@@ -1,4 +1,3 @@
-# -*- coding: utf-8 -*-
 """Non-FoV vs field-dependent (FoV) PSF — speed / accuracy / clump comparison.
 
 Both reconstructions go through the **same patching path**

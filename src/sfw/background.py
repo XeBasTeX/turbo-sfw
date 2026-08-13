@@ -1,4 +1,3 @@
-# -*- coding: utf-8 -*-
 """Background estimation utilities for SMLM frames."""
 
 from typing import NamedTuple

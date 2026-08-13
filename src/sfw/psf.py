@@ -1,13 +1,14 @@
-# -*- coding: utf-8 -*-
 """PSF parameter estimation from raw SMLM frames."""
 
 from __future__ import annotations
 
 import logging
+import warnings
 
 import numpy as np
 from photutils.detection import DAOStarFinder
 from photutils.psf import fit_fwhm
+from photutils.utils.exceptions import NoDetectionsWarning
 from scipy.spatial import KDTree
 
 from sfw.background import estimate_background
@@ -73,7 +74,12 @@ def estimate_psf_sigma(
             fwhm=fwhm_guess_px,
             exclude_border=True,
         )
-        sources = finder(sub)
+        # An empty field is an expected outcome when estimating the PSF; it
+        # should simply contribute no fitted widths, not emit a warning for
+        # every sampled frame.
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", NoDetectionsWarning)
+            sources = finder(sub)
         if sources is None or len(sources) == 0:
             continue
 

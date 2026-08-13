@@ -1,0 +1,2 @@
+# Preserve vendored source exactly when clang-format is invoked from an editor.
+DisableFormat: true

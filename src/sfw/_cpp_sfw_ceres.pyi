@@ -9,8 +9,6 @@ Only float64 is supported by ``run_sfw``; passing ``dtype='float32'`` raises
 ``ValueError`` at runtime.
 """
 
-from __future__ import annotations
-
 from typing import Any
 
 class SFWResult:

@@ -1,4 +1,3 @@
-# -*- coding: utf-8 -*-
 """Field-dependent (FoV-varying) PSF demo via a per-patch Gaussian σ.
 
 JWST PSFs vary across the detector. We capture that *pragmatically* inside the

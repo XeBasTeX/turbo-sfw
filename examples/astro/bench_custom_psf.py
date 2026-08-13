@@ -1,4 +1,3 @@
-# -*- coding: utf-8 -*-
 """Speed/accuracy trade-off: fitted-Gaussian σ vs the true JWST PSF in C++.
 
 The C++ SFW backend now convolves with an arbitrary PSF kernel (`psf=` in
@@ -95,13 +94,13 @@ def synthetic(kernel, *, N=128, K=30, noise=0.01, regul=1e-3, max_spikes=80, see
     ):
         x = np.asarray(res.x).reshape(-1, 2)
         rmse, n_match = _greedy_match(x, gt, N)
-        out[name] = dict(
-            n=res.n_spikes,
-            n_match=n_match,
-            rmse=rmse,
-            resid=_rms(img - model_fn(res)),
-            runtime=res.runtime,
-        )
+        out[name] = {
+            "n": res.n_spikes,
+            "n_match": n_match,
+            "rmse": rmse,
+            "resid": _rms(img - model_fn(res)),
+            "runtime": res.runtime,
+        }
     return out, K
 
 

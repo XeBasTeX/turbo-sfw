@@ -6,11 +6,11 @@
 //
 // Forward model:
 //   phi(a, x)  = irfft2( H · rfft2( scatter(a, x) ) )     (bilinear scatter)
-//   phi_adj(y) = irfft2( H · rfft2( y ) )                  (H is real & even)
+//   phi_adj(y) = irfft2( conj(H) · rfft2( y ) )
 //
 //   H is the rfft2 of the Gaussian PSF, normalised to integrate to 1.
-//   Because H is real-valued and even (symmetric Gaussian centred at origin),
-//   its DFT is real and H[k] = conj(H[k]), so phi_adj = forward convolution.
+//   For the analytic Gaussian, H is real and even, so the two operators
+//   coincide. Arbitrary empirical PSFs need the conjugate in the adjoint.
 //
 // Frames are (Ny, Nx) row-major. Pixel pitch is isotropic by construction:
 // the position domain is [gauche, droit] on the column (x) axis and
@@ -44,6 +44,7 @@
 #include <complex>
 #include <concepts>
 #include <memory>
+#include <numeric>
 #include <stdexcept>
 #include <thread>
 #include <utility>
@@ -108,8 +109,12 @@ template <> struct FftwTraits<float> {
   static Plan c2r(int ny, int nx, Cx *in, float *out, unsigned f) {
     return fftwf_plan_dft_c2r_2d(ny, nx, in, out, f);
   }
-  static void exec(Plan p) { fftwf_execute(p); }
-  static void destroy(Plan p) { fftwf_destroy_plan(p); }
+  static void exec(Plan p) {
+    fftwf_execute(p);
+  }
+  static void destroy(Plan p) {
+    fftwf_destroy_plan(p);
+  }
 };
 
 template <> struct FftwTraits<double> {
@@ -121,8 +126,12 @@ template <> struct FftwTraits<double> {
   static Plan c2r(int ny, int nx, Cx *in, double *out, unsigned f) {
     return fftw_plan_dft_c2r_2d(ny, nx, in, out, f);
   }
-  static void exec(Plan p) { fftw_execute(p); }
-  static void destroy(Plan p) { fftw_destroy_plan(p); }
+  static void exec(Plan p) {
+    fftw_execute(p);
+  }
+  static void destroy(Plan p) {
+    fftw_destroy_plan(p);
+  }
 };
 
 static std::mutex g_fftw_plan_mutex; // internal linkage: one per .so
@@ -319,7 +328,8 @@ template <std::floating_point T> inline uint64_t fnv1a_hash(const Mat<T> &m) {
     h *= 1099511628211ULL; // FNV prime
   }
   // Fold in the shape so two same-byte kernels of different shape differ.
-  h ^= (static_cast<uint64_t>(m.rows()) << 32) ^ static_cast<uint64_t>(m.cols());
+  h ^=
+      (static_cast<uint64_t>(m.rows()) << 32) ^ static_cast<uint64_t>(m.cols());
   return h | 1ULL; // never 0 (0 is reserved for the Gaussian path)
 }
 
@@ -372,6 +382,13 @@ MatC<T> build_psf_from_kernel(int Ny, int Nx, const Mat<T> &kernel,
     throw std::invalid_argument(
         "custom PSF kernel is larger than the frame (kh<=Ny, kw<=Nx required)");
   }
+  if (!kernel.allFinite()) {
+    throw std::invalid_argument(
+        "custom PSF kernel must contain only finite values");
+  }
+  if ((kernel.array() < T(0)).any()) {
+    throw std::invalid_argument("custom PSF kernel must be non-negative");
+  }
   const int cy = kh / 2;
   const int cx = kw / 2;
   Mat<T> h = Mat<T>::Zero(Ny, Nx);
@@ -403,26 +420,36 @@ template <std::floating_point T> struct ForwardModel {
   FFT2D<T> *f2d;      // non-owning
   const MatC<T> *h_f; // non-owning
 
-  [[nodiscard]] double range_x() const { return droit - gauche; }
+  [[nodiscard]] double range_x() const {
+    return droit - gauche;
+  }
   [[nodiscard]] double range_y() const {
     return range_x() * static_cast<double>(Ny) / Nx;
   }
   [[nodiscard]] double pixel_scale_x() const {
-    return double(Nx - 1) / range_x();
+    return static_cast<double>(Nx - 1) / range_x();
   }
   [[nodiscard]] double pixel_scale_y() const {
-    return double(Ny - 1) / range_y();
+    return static_cast<double>(Ny - 1) / range_y();
+  }
+
+  [[nodiscard]] Mat<T> fwd(const Mat<T> &y) const {
+    return f2d->irfft2(h_f->array() * f2d->rfft2(y).array());
   }
 
   [[nodiscard]] Mat<T> adj(const Mat<T> &y) const {
-    return f2d->irfft2(h_f->array() * f2d->rfft2(y).array());
+    return f2d->irfft2(h_f->array().conjugate() * f2d->rfft2(y).array());
   }
 
   // Lower-level transforms, exposed so the hot loss/grad path can work in the
   // frequency domain (compute the residual spectrum once, reuse it for the
   // adjoint) instead of round-tripping through real space twice.
-  [[nodiscard]] MatC<T> rfft(const Mat<T> &y) const { return f2d->rfft2(y); }
-  [[nodiscard]] Mat<T> irfft(const MatC<T> &Y) const { return f2d->irfft2(Y); }
+  [[nodiscard]] MatC<T> rfft(const Mat<T> &y) const {
+    return f2d->rfft2(y);
+  }
+  [[nodiscard]] Mat<T> irfft(const MatC<T> &Y) const {
+    return f2d->irfft2(Y);
+  }
 };
 
 // ‖irfft2(R)‖²  computed directly from the half-spectrum R (Ny×(Nx/2+1)) via
@@ -444,8 +471,8 @@ template <std::floating_point T>
 ForwardModel<T> get_model(int Ny, int Nx, double gauche, double droit,
                           double sigma, const Mat<T> *custom_psf = nullptr) {
   auto &ctx = get_ctx<T>();
-  const uint64_t psf_hash = (custom_psf != nullptr) ? fnv1a_hash<T>(*custom_psf)
-                                                     : 0ULL;
+  const uint64_t psf_hash =
+      (custom_psf != nullptr) ? fnv1a_hash<T>(*custom_psf) : 0ULL;
   if (!ctx.key.matches(Ny, Nx, gauche, droit, sigma, psf_hash)) {
     ctx.f2d = std::make_unique<FFT2D<T>>(Ny, Nx);
     ctx.h_f = (custom_psf != nullptr)
@@ -454,6 +481,119 @@ ForwardModel<T> get_model(int Ny, int Nx, double gauche, double droit,
     ctx.key = {Ny, Nx, gauche, droit, sigma, psf_hash};
   }
   return ForwardModel<T>{Ny, Nx, gauche, droit, ctx.f2d.get(), &ctx.h_f};
+}
+
+// Common validation for both public solver entry points. Acquisitions may be
+// signed because callers commonly background-subtract camera frames.
+template <std::floating_point T>
+void validate_solver_inputs(const Mat<T> &acq, double regul, int nIter,
+                            double gauche, double droit, double sigma,
+                            int lbfgs_maxiter, double tol, double merge_dist,
+                            bool allow_zero_regul = false) {
+  if (acq.rows() < 2 || acq.cols() < 2 || acq.rows() % 2 != 0 ||
+      acq.cols() % 2 != 0) {
+    throw std::invalid_argument("Ny and Nx must be even and at least 2");
+  }
+  if (!acq.allFinite()) {
+    throw std::invalid_argument("acquis must contain only finite values");
+  }
+  if (!std::isfinite(gauche) || !std::isfinite(droit) || !(droit > gauche)) {
+    throw std::invalid_argument("droit must be finite and greater than gauche");
+  }
+  if (!std::isfinite(sigma) || !(sigma > 0.0)) {
+    throw std::invalid_argument("sigma must be finite and > 0");
+  }
+  if (!std::isfinite(regul) ||
+      (allow_zero_regul ? regul < 0.0 : regul <= 0.0)) {
+    throw std::invalid_argument(allow_zero_regul
+                                    ? "regul must be finite and >= 0"
+                                    : "regul must be finite and > 0");
+  }
+  if (nIter < 0 || lbfgs_maxiter < 0 || !std::isfinite(tol) || tol < 0.0 ||
+      !std::isfinite(merge_dist)) {
+    throw std::invalid_argument(
+        "nIter/lbfgs_maxiter must be non-negative, tol must be finite and "
+        ">= 0, and merge_dist must be finite");
+  }
+}
+
+// ── Validation for the standalone amplitude solve ────────────────────────────
+// Unlike the SFW inner convex step (where `x` always comes from the certificate
+// argmax and is in range by construction), optimize_amplitudes takes
+// caller-supplied positions, so out-of-range values must be rejected rather
+// than silently clamped by bilerp_idx.  `x` is (row=y, col=x): the column axis
+// spans [gauche, droit] and the row axis [gauche, gauche + range_x*Ny/Nx].
+template <std::floating_point T>
+void validate_amp_inputs(const Mat<T> &x, int Ny, int Nx, double gauche,
+                         double droit, double sigma) {
+  if (!(droit > gauche)) {
+    throw std::invalid_argument("droit must be > gauche");
+  }
+  if (!(sigma > 0.0)) {
+    throw std::invalid_argument("sigma must be > 0");
+  }
+  const double range_x = droit - gauche;
+  const double range_y = range_x * static_cast<double>(Ny) / Nx;
+  for (Eigen::Index k = 0; k < x.rows(); k++) {
+    const double py = double(x(k, 0));
+    const double px = double(x(k, 1));
+    // NaN fails every comparison, so it fails these too and is rejected.
+    const bool row_ok = py >= gauche && py <= gauche + range_y;
+    const bool col_ok = px >= gauche && px <= droit;
+    if (!(row_ok && col_ok)) {
+      throw std::invalid_argument(
+          "x outside the grid: rows must lie in "
+          "[gauche, gauche + (droit-gauche)*Ny/Nx] and columns in "
+          "[gauche, droit]");
+    }
+  }
+}
+
+// ── Non-negative amplitude solve (active set) ────────────────────────────────
+// Clamping the unconstrained minimiser at 0 does not give the minimiser over
+// {a >= 0}: dropping an atom changes the optimal amplitudes of the survivors,
+// and the clamped objective can even exceed the unclamped one.  Refit on the
+// surviving support until it stops shrinking (at most K passes, since the
+// support strictly shrinks otherwise).
+//
+// `solve(x_sub, a_sub)` must minimise the convex objective over `a_sub` for the
+// fixed positions `x_sub`, warm-started from the passed-in `a_sub`.
+template <std::floating_point T, typename SolveFn>
+void nonneg_refit(Vec<T> &a, const Mat<T> &x, SolveFn &&solve) {
+  std::vector<int> support(static_cast<size_t>(a.size()));
+  std::iota(support.begin(), support.end(), 0);
+  while (true) {
+    std::vector<int> keep;
+    keep.reserve(support.size());
+    for (int k : support) {
+      if (a(k) > T(0)) {
+        keep.push_back(k);
+      }
+    }
+    if (keep.size() == support.size()) {
+      break; // every active amplitude is positive → constrained optimum
+    }
+    const int n = static_cast<int>(keep.size());
+    Mat<T> x_sub(n, 2);
+    Vec<T> a_sub(n);
+    for (int i = 0; i < n; i++) {
+      x_sub(i, 0) = x(keep[i], 0);
+      x_sub(i, 1) = x(keep[i], 1);
+      a_sub(i) = a(keep[i]); // warm start from the surviving values
+    }
+    if (n > 0) {
+      solve(x_sub, a_sub);
+    }
+    a.setZero();
+    for (int i = 0; i < n; i++) {
+      a(keep[i]) = a_sub(i);
+    }
+    support.swap(keep);
+    if (support.empty()) {
+      break;
+    }
+  }
+  a = a.cwiseMax(T(0)); // guard: exact zeros / a no-op solve
 }
 
 // ── Shared bilinear-interpolation index helper ───────────────────────────────
@@ -479,13 +619,15 @@ inline BilerpIdx bilerp_idx(double pi, double pj, int Ny, int Nx) {
 // ── Forward / adjoint operators
 // ───────────────────────────────────────────────
 
-// Bilinear scatter of the atoms onto the pixel grid (pre-convolution spike map).
+// Bilinear scatter of the atoms onto the pixel grid (pre-convolution spike
+// map).
 template <std::floating_point T>
-Mat<T> scatter_atoms(const Vec<T> &a, const Mat<T> &x, const ForwardModel<T> &m) {
+Mat<T> scatter_atoms(const Vec<T> &a, const Mat<T> &x,
+                     const ForwardModel<T> &m) {
   Mat<T> sp = Mat<T>::Zero(m.Ny, m.Nx);
   const double sc_y = m.pixel_scale_y();
   const double sc_x = m.pixel_scale_x();
-  for (int k = 0; k < (int)a.size(); k++) {
+  for (int k = 0; k < static_cast<int>(a.size()); k++) {
     auto idx = bilerp_idx((double(x(k, 0)) - m.gauche) * sc_y,
                           (double(x(k, 1)) - m.gauche) * sc_x, m.Ny, m.Nx);
     T ak = a(k);
@@ -499,9 +641,7 @@ Mat<T> scatter_atoms(const Vec<T> &a, const Mat<T> &x, const ForwardModel<T> &m)
 
 template <std::floating_point T>
 Mat<T> phi_fwd(const Vec<T> &a, const Mat<T> &x, const ForwardModel<T> &m) {
-  // phi_fwd = adj(scatter): h_f is real & even, so the PSF convolution is its
-  // own adjoint and we reuse ForwardModel::adj here.
-  return m.adj(scatter_atoms(a, x, m));
+  return m.fwd(scatter_atoms(a, x, m));
 }
 
 // ── Bilinear sample + gradient w.r.t. continuous pixel coords
@@ -552,8 +692,8 @@ template <std::floating_point T> inline T l1_subgrad(T ak, bool l1_abs) {
 // only the data term keeps amplitudes from running to -inf.
 // Frequency-domain residual path.  `acq_f` = rfft2(acquisition), precomputed
 // once per frame and reused across every inner solve / line-search probe.  The
-// data term is evaluated via Parseval (no inverse transform); the adjoint `p` is
-// only formed when a gradient is requested.  Per evaluation this is 1 rfft2
+// data term is evaluated via Parseval (no inverse transform); the adjoint `p`
+// is only formed when a gradient is requested.  Per evaluation this is 1 rfft2
 // (+ 1 irfft2 when `need_grad`), vs the previous 4 transforms.
 template <std::floating_point T>
 LG<T> loss_grad_a(const Vec<T> &a, const Mat<T> &x, const MatC<T> &acq_f,
@@ -563,14 +703,16 @@ LG<T> loss_grad_a(const Vec<T> &a, const Mat<T> &x, const MatC<T> &acq_f,
   const double sc_x = m.pixel_scale_x();
   // R_f = rfft2(residual) = h_f·rfft2(scatter) − rfft2(acq).
   MatC<T> R_f =
-      (m.h_f->array() * m.rfft(scatter_atoms(a, x, m)).array()).matrix() - acq_f;
+      (m.h_f->array() * m.rfft(scatter_atoms(a, x, m)).array()).matrix() -
+      acq_f;
   T pen = l1_abs ? a.cwiseAbs().sum() : a.sum();
   T L = (T(0.5) * parseval_sq<T>(R_f, m.Ny, m.Nx)) + (T(lam) * pen);
   Vec<T> g;
   if (need_grad) {
-    Mat<T> p = m.irfft((m.h_f->array() * R_f.array()).matrix()); // = adj(res)
-    g.resize((int)a.size());
-    for (int k = 0; k < (int)a.size(); k++) {
+    Mat<T> p = m.irfft(
+        (m.h_f->array().conjugate() * R_f.array()).matrix()); // adj(res)
+    g.resize(static_cast<int>(a.size()));
+    for (int k = 0; k < static_cast<int>(a.size()); k++) {
       g(k) = bilerp(p, (double(x(k, 0)) - m.gauche) * sc_y,
                     (double(x(k, 1)) - m.gauche) * sc_x, m.Ny, m.Nx)
                  .val +
@@ -580,35 +722,91 @@ LG<T> loss_grad_a(const Vec<T> &a, const Mat<T> &x, const MatC<T> &acq_f,
   return {L, g};
 }
 
+// Positions inside `params` are unit-normalised, not in grid units — see
+// pack_joint_params.  The gradient below is therefore dL/d(unit), which carries
+// (N-1) rather than the grid-dependent pixel_scale = (N-1)/range.
 template <std::floating_point T>
 LG<T> loss_grad_joint(const Vec<T> &params, int K, const MatC<T> &acq_f,
                       double lam, const ForwardModel<T> &m, bool l1_abs = true,
                       bool need_grad = true) {
   const double sc_y = m.pixel_scale_y();
   const double sc_x = m.pixel_scale_x();
+  const double range_y = m.range_y();
+  const double range_x = m.range_x();
   Vec<T> a = params.head(K);
   Mat<T> x(K, 2);
   for (int k = 0; k < K; k++) {
-    x(k, 0) = params(K + (2 * k));
-    x(k, 1) = params(K + (2 * k) + 1);
+    x(k, 0) = T(m.gauche + (double(params(K + (2 * k))) * range_y));
+    x(k, 1) = T(m.gauche + (double(params(K + (2 * k) + 1)) * range_x));
   }
   MatC<T> R_f =
-      (m.h_f->array() * m.rfft(scatter_atoms(a, x, m)).array()).matrix() - acq_f;
+      (m.h_f->array() * m.rfft(scatter_atoms(a, x, m)).array()).matrix() -
+      acq_f;
   T pen = l1_abs ? a.cwiseAbs().sum() : a.sum();
   T L = (T(0.5) * parseval_sq<T>(R_f, m.Ny, m.Nx)) + (T(lam) * pen);
   Vec<T> g;
   if (need_grad) {
-    Mat<T> p = m.irfft((m.h_f->array() * R_f.array()).matrix()); // = adj(res)
+    Mat<T> p = m.irfft(
+        (m.h_f->array().conjugate() * R_f.array()).matrix()); // adj(res)
     g = Vec<T>::Zero(3 * K);
     for (int k = 0; k < K; k++) {
       auto b = bilerp(p, (double(x(k, 0)) - m.gauche) * sc_y,
                       (double(x(k, 1)) - m.gauche) * sc_x, m.Ny, m.Nx);
       g(k) = b.val + (T(lam) * l1_subgrad<T>(a(k), l1_abs));
-      g(K + (2 * k)) = a(k) * b.d_pi * T(sc_y);
-      g(K + (2 * k) + 1) = a(k) * b.d_pj * T(sc_x);
+      g(K + (2 * k)) = a(k) * b.d_pi * T(sc_y * range_y);     // = (Ny - 1)
+      g(K + (2 * k) + 1) = a(k) * b.d_pj * T(sc_x * range_x); // = (Nx - 1)
     }
   }
   return {L, g};
+}
+
+// ── Joint-step parameter packing ─────────────────────────────────────────────
+//
+// The joint L-BFGS optimises one vector [a (K), positions (2K)].  Positions are
+// carried unit-normalised — each axis divided by its own range, so both live in
+// [0, 1] whatever the caller's physical domain.
+//
+// In grid units the two blocks scale apart: position parameters grow with the
+// domain width while their gradients shrink with it (the dL/dx chain rule
+// carries pixel_scale = (N-1)/range), and the amplitude block does neither.
+// L-BFGS has a single scalar Hessian scaling (gamma = s'y / y'y) to serve both,
+// so accuracy collapses once |x| >> |a|: measured on a 64x64 synthetic frame,
+// position RMSE went from 0.019 px on a unit-wide domain to 0.36 px at width
+// 1e4 and 0.72 px at 1e5, purely from the domain — and scaling the image
+// amplitudes to match kept it flat, confirming the block ratio was the cause.
+//
+// Pixel units are equally scale-free but the wrong *size*: they put |x| at
+// O(N), and both backends stop on a test relative to |x| (cppoptlib's
+// gradient_norm_relative, Ceres' parameter_tolerance), so an O(N) iterate
+// loosens the threshold by N and terminates early — measurably worse than the
+// status quo on the normalised domain everyone actually uses.  Unit-normalised
+// keeps |x| at O(1), and on the default square [0,1] domain it *is* the old
+// parameterisation, so the common path is unchanged.
+
+template <std::floating_point T>
+void pack_joint_params(Vec<T> &params, const Vec<T> &a, const Mat<T> &x,
+                       const ForwardModel<T> &m) {
+  const int K = static_cast<int>(a.size());
+  const double range_y = m.range_y();
+  const double range_x = m.range_x();
+  params.resize(3 * K);
+  params.head(K) = a;
+  for (int k = 0; k < K; k++) {
+    params(K + (2 * k)) = T((double(x(k, 0)) - m.gauche) / range_y);
+    params(K + (2 * k) + 1) = T((double(x(k, 1)) - m.gauche) / range_x);
+  }
+}
+
+template <std::floating_point T>
+void unpack_joint_params(const Vec<T> &params, int K, Vec<T> &a, Mat<T> &x,
+                         const ForwardModel<T> &m) {
+  const double range_y = m.range_y();
+  const double range_x = m.range_x();
+  a = params.head(K);
+  for (int k = 0; k < K; k++) {
+    x(k, 0) = T(m.gauche + (double(params(K + (2 * k))) * range_y));
+    x(k, 1) = T(m.gauche + (double(params(K + (2 * k) + 1)) * range_x));
+  }
 }
 
 // ── SFW result (shared between modules) ──────────────────────────────────────
@@ -629,7 +827,7 @@ struct SFWResult {
 // Drop atoms whose amplitude lies below `tol`.
 template <std::floating_point T>
 void prune_atoms(Vec<T> &a, Mat<T> &x, double tol) {
-  const int K = (int)a.size();
+  const int K = static_cast<int>(a.size());
   std::vector<int> keep;
   keep.reserve(K);
   for (int k = 0; k < K; k++) {
@@ -657,7 +855,7 @@ void atom_merge(Vec<T> &a, Mat<T> &x, double merge_dist) {
   if (!(merge_dist > 0.0) || a.size() < 2) {
     return;
   }
-  const int K = (int)a.size();
+  const int K = static_cast<int>(a.size());
   std::vector<bool> alive(K, true);
   for (int i = 0; i < K; i++) {
     if (!alive[i]) {
@@ -713,7 +911,8 @@ void atom_merge(Vec<T> &a, Mat<T> &x, double merge_dist) {
 //
 //   solve_joint(Vec<T>& params, int K)
 //       Joint L-BFGS over amplitudes + positions (length 3K, layout
-//       [a_0..a_{K-1}, x0_0,y0_0, x0_1,y0_1, ...]); mutates `params` in place.
+//       [a_0..a_{K-1}, y_0,x_0, y_1,x_1, ...]); mutates `params` in place.
+//       Positions are in pixel units — see pack_joint_params.
 //
 // merge_dist < 0  →  defaults to sigma/2.
 template <std::floating_point T, typename ConvexFn, typename JointFn>
@@ -764,7 +963,7 @@ SFWResult run_sfw_loop(const Mat<T> &acq, const ForwardModel<T> &model,
     // Intentionally matches the JAX implementation.
     T xr = T(gauche + ((static_cast<double>(ri) / Ny) * range_y));
     T xc = T(gauche + ((static_cast<double>(ci) / Nx) * range_x));
-    const int Kp = (int)a.size();
+    const int Kp = static_cast<int>(a.size());
     a.conservativeResize(Kp + 1);
     a(Kp) = T(1);
     x.conservativeResize(Kp + 1, 2);
@@ -777,18 +976,10 @@ SFWResult run_sfw_loop(const Mat<T> &acq, const ForwardModel<T> &model,
 
     // 4. Joint step: optimise a and x together
     {
-      Vec<T> params(3 * K);
-      params.head(K) = a;
-      for (int k = 0; k < K; k++) {
-        params(K + (2 * k)) = x(k, 0);
-        params(K + (2 * k) + 1) = x(k, 1);
-      }
+      Vec<T> params;
+      pack_joint_params<T>(params, a, x, model);
       solve_joint(params, K);
-      a = params.head(K);
-      for (int k = 0; k < K; k++) {
-        x(k, 0) = params(K + (2 * k));
-        x(k, 1) = params(K + (2 * k) + 1);
-      }
+      unpack_joint_params<T>(params, K, a, x, model);
     }
 
     // Project amplitudes to non-negative: negative values are unphysical
@@ -809,13 +1000,13 @@ SFWResult run_sfw_loop(const Mat<T> &acq, const ForwardModel<T> &model,
   double rt =
       std::chrono::duration<double>(std::chrono::steady_clock::now() - t0)
           .count();
-  const int ns = (int)a.size();
+  const int ns = static_cast<int>(a.size());
   std::vector<double> ao(ns);
-  std::vector<double> xo(2 * ns);
+  std::vector<double> xo(2ULL * static_cast<size_t>(ns));
   for (int i = 0; i < ns; i++) {
     ao[i] = double(a(i));
-    xo[2 * i] = double(x(i, 0));
-    xo[(2 * i) + 1] = double(x(i, 1));
+    xo[2ULL * static_cast<size_t>(i)] = double(x(i, 0));
+    xo[(2ULL * static_cast<size_t>(i)) + 1] = double(x(i, 1));
   }
   return {.a = ao,
           .x = xo,
@@ -836,7 +1027,10 @@ std::vector<SFWResult> run_sfw_batch_impl(const std::vector<Mat<T>> &frames,
                                           const std::vector<double> &reguls,
                                           int n_threads,
                                           RunSingleFn &&run_single) {
-  const int n_frames = (int)frames.size();
+  const int n_frames = static_cast<int>(frames.size());
+  if (n_frames == 0) {
+    throw std::invalid_argument("batch must contain at least one frame");
+  }
   if (n_threads <= 0) {
     n_threads = static_cast<int>(std::thread::hardware_concurrency());
   }
@@ -892,9 +1086,9 @@ inline void render_splat_frame(float *out, int N_out_y, int N_out_x,
     return;
   }
   const double range_x = droit - gauche;
-  const double sc_x = double(N_out_x - 1) / range_x;
+  const double sc_x = static_cast<double>(N_out_x - 1) / range_x;
   const double range_y = range_x * static_cast<double>(N_out_y) / N_out_x;
-  const double sc_y = double(N_out_y - 1) / range_y;
+  const double sc_y = static_cast<double>(N_out_y - 1) / range_y;
   const double sigma_px = sigma * sc_x; // isotropic pitch → use either axis
   const double inv_two_s2 = 0.5 / (sigma_px * sigma_px);
   const int r_px =

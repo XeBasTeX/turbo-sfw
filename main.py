@@ -59,11 +59,8 @@ def smlm_quickstart() -> None:
     print(f"PSF sigma: {sigma:.4f} normalized  ({SIGMA_NM:.1f} nm)")
 
     run = sfw.create_runner(
-        Ny=Ny,
-        Nx=Nx,
-        gauche=0.0,
-        droit=1.0,
-        sigma=sigma,
+        sfw.Grid.unit(Nx),
+        sigma,
         backend="cpp",  # "ceres" also works on macOS ARM
         max_spikes=160,
     )
@@ -90,7 +87,7 @@ def smlm_quickstart() -> None:
     # backend and renderer share (a bare *Nx / *Ny would mislocate the points).
     rows, cols = render.measure_to_pixels(positions, Ny, Nx)
 
-    fig, axes = plt.subplots(1, 2, figsize=(11, 5))
+    _, axes = plt.subplots(1, 2, figsize=(11, 5))
     axes[0].imshow(frame, cmap="gray", origin="upper")
     axes[0].scatter(cols, rows, s=10, c="r", linewidths=0)
     axes[0].set_title(f"Acquisition + {result.n_spikes} detected molecules")
@@ -150,7 +147,7 @@ def rectangular_demo() -> None:
         )
 
     img = render.gaussian_image(amp, pos, N=4 * Nx, sigma=sigma / 2, N_y=4 * Ny)
-    fig, axes = plt.subplots(1, 2, figsize=(12, 4))
+    _, axes = plt.subplots(1, 2, figsize=(12, 4))
     axes[0].imshow(acquis, cmap="gray", origin="upper")
     axes[0].scatter(cols, rows, s=30, c="r", marker="+")
     axes[0].set_title(f"Synthetic {Ny}×{Nx} acquisition + recovered")

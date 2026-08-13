@@ -6,8 +6,8 @@ CLI can render reconstructions without pulling either backend in.
 Two entry points:
 
 - :func:`gaussian_image` rasterises an off-grid measure ``(a, x)`` onto a
-  pixel grid via dense Gaussian splatting. Suitable for super-resolved
-  exports — the cost is O(N·H·W) which is fine at rendering time.
+  pixel grid via localised Gaussian splatting with discrete full-plane mass
+  normalisation. Suitable for quantitative super-resolved exports.
 
 - :func:`plot_overlay` produces a matplotlib figure overlaying the
   reconstructed Diracs on (an optional) acquisition image.
@@ -36,7 +36,7 @@ def gaussian_image(
     extent: tuple[float, float] = (0.0, 1.0),
     N_y: int | None = None,
 ) -> np.ndarray:
-    """Dense rasterisation of a discrete measure as a sum of normalised Gaussians.
+    """Rasterise a discrete measure as a sum of full-plane-normalised Gaussians.
 
     Parameters
     ----------
@@ -52,32 +52,56 @@ def gaussian_image(
 
     Returns
     -------
-    img : (N_y, N) float32 array, indexed [row=y, col=x].
+    img : (N_y, N) float32 array, indexed [row=y, col=x]. Interior atoms sum
+        to their amplitude; border atoms retain only their in-frame flux.
     """
-    a = np.asarray(a, dtype=np.float32).reshape(-1)
-    x = np.asarray(x, dtype=np.float32).reshape(-1, 2)
+    a = np.asarray(a, dtype=np.float64).reshape(-1)
+    x = np.asarray(x, dtype=np.float64).reshape(-1, 2)
     Ny = int(N) if N_y is None else int(N_y)
     Nx = int(N)
+    if Ny <= 0 or Nx <= 0:
+        raise ValueError("N and N_y must be > 0")
+    if x.shape[0] != a.size:
+        raise ValueError("a and x must contain the same number of atoms")
+    if not np.isfinite(a).all() or not np.isfinite(x).all():
+        raise ValueError("a and x must contain only finite values")
+    if not np.isfinite(sigma) or sigma <= 0.0:
+        raise ValueError("sigma must be finite and > 0")
+    if not np.isfinite(extent).all() or not extent[1] > extent[0]:
+        raise ValueError("extent must be finite with right > left")
     if a.size == 0:
         return np.zeros((Ny, Nx), dtype=np.float32)
 
     range_x = float(extent[1]) - float(extent[0])
     range_y = range_x * Ny / Nx
-    grid_x = np.linspace(extent[0], extent[1], Nx, dtype=np.float32)
-    grid_y = np.linspace(extent[0], extent[0] + range_y, Ny, dtype=np.float32)
-    Y, X = np.meshgrid(grid_y, grid_x, indexing="ij")
-
     sigma_f = float(sigma)
-    sigma2 = 2.0 * sigma_f**2
-    # Analytical full-plane discrete sum of exp(-r²/2σ²) ≈ 2π σ² / dx²,
-    # used as the normaliser so atoms near the FoV border are not amplified
-    # by their truncated kernel sum (the old `kernel.sum()` divisor).
     dx = range_x / max(Nx - 1, 1)
-    norm = 2.0 * np.pi * sigma_f**2 / (dx * dx)
+    dy = range_y / max(Ny - 1, 1)
+    # Eight standard deviations leaves < 1e-14 of the continuous Gaussian
+    # tail.  The normaliser is evaluated on this *full-plane* lattice, while
+    # only in-frame samples are written: edge emitters therefore lose exactly
+    # their off-frame flux instead of being artificially brightened.
+    radius_y = max(1, int(np.ceil(8.0 * sigma_f / dy)))
+    radius_x = max(1, int(np.ceil(8.0 * sigma_f / dx)))
     img = np.zeros((Ny, Nx), dtype=np.float32)
     for amp, (yp, xp) in zip(a, x, strict=True):
-        kernel = np.exp(-((Y - yp) ** 2 + (X - xp) ** 2) / sigma2)
-        img += amp * (kernel / norm)
+        py = (yp - extent[0]) / dy
+        px = (xp - extent[0]) / dx
+        iy0 = int(np.floor(py))
+        ix0 = int(np.floor(px))
+        rows = np.arange(iy0 - radius_y, iy0 + radius_y + 1)
+        cols = np.arange(ix0 - radius_x, ix0 + radius_x + 1)
+        wy = np.exp(-0.5 * ((rows - py) * dy / sigma_f) ** 2)
+        wx = np.exp(-0.5 * ((cols - px) * dx / sigma_f) ** 2)
+        norm = float(wy.sum() * wx.sum())
+
+        keep_y = (rows >= 0) & (rows < Ny)
+        keep_x = (cols >= 0) & (cols < Nx)
+        if np.any(keep_y) and np.any(keep_x):
+            kernel = np.multiply.outer(wy[keep_y], wx[keep_x])
+            img[np.ix_(rows[keep_y], cols[keep_x])] += (
+                float(amp) * kernel / norm
+            ).astype(np.float32)
     return img
 
 
@@ -142,7 +166,7 @@ def plot_overlay(
     acquis: np.ndarray | None = None,
     *,
     extent: tuple[float, float] = (0.0, 1.0),
-    ax: "plt.Axes | None" = None,
+    ax: plt.Axes | None = None,
     title: str | None = None,
 ):
     """Overlay reconstructed Diracs on an optional acquisition image.

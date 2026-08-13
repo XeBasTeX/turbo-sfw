@@ -27,10 +27,13 @@ def test_cli_writes_npz(tmp_path):
     tifffile = pytest.importorskip("tifffile")
     from sfw.cli import main
 
-    stack = np.stack([_synth_frame(seed=s) for s in range(2)])
+    stack = np.stack([_synth_frame(seed=s) for s in range(3)])
     inp = tmp_path / "stack.tif"
     out = tmp_path / "out.npz"
-    tifffile.imwrite(str(inp), stack)
+    # Specify the grayscale stack layout explicitly.  Without these options,
+    # tifffile currently interprets a three-frame stack as planar RGB, but
+    # will change that default in a future release.
+    tifffile.imwrite(str(inp), stack, photometric="minisblack", planarconfig="separate")
 
     rc = main(
         [
@@ -45,6 +48,8 @@ def test_cli_writes_npz(tmp_path):
             "cpp",
             "--n-threads",
             "1",
+            "--batch-size",
+            "1",
         ]
     )
 
@@ -55,4 +60,4 @@ def test_cli_writes_npz(tmp_path):
     assert data["a"].ndim == 1
     assert data["x"].ndim == 2 and data["x"].shape[-1] == 2
     if len(data["frame_idx"]):
-        assert data["frame_idx"].max() <= 1
+        assert data["frame_idx"].max() <= 2

@@ -6,6 +6,10 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 
+# Let clangd and clang-tidy use the exact command lines produced by CMake.
+# This is harmless for generators that do not support compilation databases.
+set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
+
 # scikit-build-core sets Python_EXECUTABLE; ensure that's used for find_package.
 find_package(Python REQUIRED COMPONENTS Interpreter Development.Module)
 find_package(pybind11 CONFIG REQUIRED)

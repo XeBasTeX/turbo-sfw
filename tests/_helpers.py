@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import numpy as np
 
-
 # Default domain used across the suite. Backends that need different N or
 # sigma can pass overrides — keeping the defaults aligned keeps test data
 # interchangeable.

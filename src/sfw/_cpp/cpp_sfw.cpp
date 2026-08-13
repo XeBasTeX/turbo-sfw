@@ -227,20 +227,25 @@ optimize_amp_cppoptlib_impl(const Mat<T> &acq, const Mat<T> &x, int Ny, int Nx,
   const MatC<T> acq_f = model.rfft(acq);
   const int K = static_cast<int>(x.rows());
 
-  Vec<T> a = (a0 != nullptr) ? *a0 : Vec<T>::Ones(K);
-  if (K > 0 && lbfgs_maxiter > 0) {
+  auto solve = [&](const Mat<T> &xs, Vec<T> &as) {
+    if (as.size() == 0 || lbfgs_maxiter <= 0) {
+      return;
+    }
     ConvexProblem<T> prob;
-    prob.x_ptr = &x;
+    prob.x_ptr = &xs;
     prob.acq_f_ptr = &acq_f;
     prob.lam = regul;
     prob.model_ptr = &model;
     cppoptlib::solver::Lbfgs<ConvexProblem<T>, 10, LS> solver(
         make_iter_progress<ConvexProblem<T>>(lbfgs_maxiter));
-    cppoptlib::function::FunctionState<T> state(a);
-    a = std::get<0>(solver.Minimize(prob, state)).x;
-  }
+    cppoptlib::function::FunctionState<T> state(as);
+    as = std::get<0>(solver.Minimize(prob, state)).x;
+  };
+
+  Vec<T> a = (a0 != nullptr) ? *a0 : Vec<T>::Ones(K);
+  solve(x, a);
   if (nonneg) {
-    a = a.cwiseMax(T(0));
+    nonneg_refit<T>(a, x, solve);
   }
   double loss =
       double(loss_grad_a<T>(a, x, acq_f, regul, model, true, false).first);
@@ -277,8 +282,9 @@ std::optional<Mat<T>> psf_to_mat(const py::object &psf_obj) {
   if (psf_obj.is_none()) {
     return std::nullopt;
   }
-  auto arr = py::cast<py::array_t<T, py::array::c_style | py::array::forcecast>>(
-      psf_obj);
+  auto arr =
+      py::cast<py::array_t<T, py::array::c_style | py::array::forcecast>>(
+          psf_obj);
   auto buf = arr.request();
   if (buf.ndim != 2) {
     throw std::invalid_argument("psf must be a 2D array");
@@ -287,15 +293,19 @@ std::optional<Mat<T>> psf_to_mat(const py::object &psf_obj) {
       Eigen::Matrix<T, Eigen::Dynamic, Eigen::Dynamic, Eigen::RowMajor>;
   int kh = static_cast<int>(buf.shape[0]);
   int kw = static_cast<int>(buf.shape[1]);
-  return Mat<T>(Eigen::Map<const RMat>(static_cast<const T *>(buf.ptr), kh, kw));
+  return Mat<T>(
+      Eigen::Map<const RMat>(static_cast<const T *>(buf.ptr), kh, kw));
 }
 
+// `c_style | forcecast` is load-bearing: without it a strided or F-ordered
+// array is accepted as-is and the Eigen::Map below reads Ny*Nx contiguous
+// elements from the parent buffer, silently ignoring its strides.
 template <typename T>
-SFWResult run_sfw_impl(py::array_t<T> acquis_np, double regul, int nIter,
-                       double gauche, double droit, double sigma,
-                       int lbfgs_maxiter, double tol, double merge_dist,
-                       LineSearchKind ls,
-                       const Mat<T> *custom_psf = nullptr) {
+SFWResult run_sfw_impl(
+    py::array_t<T, py::array::c_style | py::array::forcecast> acquis_np,
+    double regul, int nIter, double gauche, double droit, double sigma,
+    int lbfgs_maxiter, double tol, double merge_dist, LineSearchKind ls,
+    const Mat<T> *custom_psf = nullptr) {
   auto buf = acquis_np.request();
   if (buf.ndim != 2) {
     throw std::invalid_argument("acquis must be a 2D array");
@@ -309,6 +319,8 @@ SFWResult run_sfw_impl(py::array_t<T> acquis_np, double regul, int nIter,
   using RMat =
       Eigen::Matrix<T, Eigen::Dynamic, Eigen::Dynamic, Eigen::RowMajor>;
   Mat<T> acq = Eigen::Map<const RMat>(static_cast<const T *>(buf.ptr), Ny, Nx);
+  validate_solver_inputs<T>(acq, regul, nIter, gauche, droit, sigma,
+                            lbfgs_maxiter, tol, merge_dist);
 
   py::gil_scoped_release release;
   return run_sfw_cppoptlib<T>(acq, Ny, Nx, nIter, regul, gauche, droit, sigma,
@@ -318,12 +330,12 @@ SFWResult run_sfw_impl(py::array_t<T> acquis_np, double regul, int nIter,
 // ── Amplitude-only convex solve: numpy wrapper ───────────────────────────────
 
 template <typename T>
-std::pair<py::array_t<T>, double>
-optimize_amplitudes_impl(py::array_t<T> acquis_np, py::array_t<T> x_np,
-                         double regul, const py::object &a0_obj, double gauche,
-                         double droit, double sigma, int lbfgs_maxiter,
-                         bool nonneg, LineSearchKind ls,
-                         const Mat<T> *custom_psf = nullptr) {
+std::pair<py::array_t<T>, double> optimize_amplitudes_impl(
+    py::array_t<T, py::array::c_style | py::array::forcecast> acquis_np,
+    py::array_t<T, py::array::c_style | py::array::forcecast> x_np,
+    double regul, const py::object &a0_obj, double gauche, double droit,
+    double sigma, int lbfgs_maxiter, bool nonneg, LineSearchKind ls,
+    const Mat<T> *custom_psf = nullptr) {
   auto buf = acquis_np.request();
   if (buf.ndim != 2) {
     throw std::invalid_argument("acquis must be a 2D array");
@@ -344,6 +356,9 @@ optimize_amplitudes_impl(py::array_t<T> acquis_np, py::array_t<T> x_np,
       Eigen::Matrix<T, Eigen::Dynamic, Eigen::Dynamic, Eigen::RowMajor>;
   Mat<T> acq = Eigen::Map<const RMat>(static_cast<const T *>(buf.ptr), Ny, Nx);
   Mat<T> x = Eigen::Map<const RMat>(static_cast<const T *>(xbuf.ptr), K, 2);
+  validate_solver_inputs<T>(acq, regul, 0, gauche, droit, sigma, lbfgs_maxiter,
+                            0.0, -1.0, true);
+  validate_amp_inputs<T>(x, Ny, Nx, gauche, droit, sigma);
 
   Vec<T> a0;
   const Vec<T> *a0_ptr = nullptr;
@@ -377,29 +392,26 @@ optimize_amplitudes_impl(py::array_t<T> acquis_np, py::array_t<T> x_np,
 
 // ── Amplitude-only convex solve: Python-facing dispatcher ────────────────────
 
-py::object optimize_amplitudes(py::object acquis_obj, py::object x_obj,
-                               double regul, const py::object &a0,
-                               double gauche, double droit, double sigma,
-                               int lbfgs_maxiter,
-                               int /* lbfgs_memory — fixed (m=10) */,
-                               const std::string &dtype,
-                               const std::string &line_search, bool nonneg,
-                               const py::object &psf) {
+py::object optimize_amplitudes(
+    py::object acquis_obj, py::object x_obj, double regul, const py::object &a0,
+    double gauche, double droit, double sigma, int lbfgs_maxiter,
+    int /* lbfgs_memory — fixed (m=10) */, const std::string &dtype,
+    const std::string &line_search, bool nonneg, const py::object &psf) {
   const LineSearchKind ls = parse_line_search(line_search);
   if (dtype == "float64" || dtype == "f64" || dtype == "double") {
     auto k = psf_to_mat<double>(psf);
+    using Arr = py::array_t<double, py::array::c_style | py::array::forcecast>;
     auto [a, loss] = optimize_amplitudes_impl<double>(
-        py::cast<py::array_t<double>>(acquis_obj),
-        py::cast<py::array_t<double>>(x_obj), regul, a0, gauche, droit, sigma,
-        lbfgs_maxiter, nonneg, ls, k ? &*k : nullptr);
+        py::cast<Arr>(acquis_obj), py::cast<Arr>(x_obj), regul, a0, gauche,
+        droit, sigma, lbfgs_maxiter, nonneg, ls, k ? &*k : nullptr);
     return py::make_tuple(a, loss);
   }
   if (dtype == "float32" || dtype == "f32" || dtype == "float") {
     auto k = psf_to_mat<float>(psf);
+    using Arr = py::array_t<float, py::array::c_style | py::array::forcecast>;
     auto [a, loss] = optimize_amplitudes_impl<float>(
-        py::cast<py::array_t<float>>(acquis_obj),
-        py::cast<py::array_t<float>>(x_obj), regul, a0, gauche, droit, sigma,
-        lbfgs_maxiter, nonneg, ls, k ? &*k : nullptr);
+        py::cast<Arr>(acquis_obj), py::cast<Arr>(x_obj), regul, a0, gauche,
+        droit, sigma, lbfgs_maxiter, nonneg, ls, k ? &*k : nullptr);
     return py::make_tuple(a, loss);
   }
   throw std::invalid_argument("dtype must be 'float32' or 'float64'");
@@ -407,13 +419,16 @@ py::object optimize_amplitudes(py::object acquis_obj, py::object x_obj,
 
 // ── Parallel batch (std::thread, float64 only) ───────────────────────────────
 
-std::vector<SFWResult>
-run_sfw_batch(py::array_t<double> batch_np, py::array_t<double> reguls_np,
-              int nIter, double gauche, double droit, double sigma,
-              int lbfgs_maxiter,
-              int /* lbfgs_memory — fixed at compile time (m=10) */, double tol,
-              double merge_dist, int n_threads, const std::string &line_search,
-              const py::object &psf) {
+// Both arrays take `c_style | forcecast` so an F-ordered stack or a strided
+// `reguls` slice is materialised C-contiguous instead of being reinterpreted
+// through the raw pointers below.
+std::vector<SFWResult> run_sfw_batch(
+    py::array_t<double, py::array::c_style | py::array::forcecast> batch_np,
+    py::array_t<double, py::array::c_style | py::array::forcecast> reguls_np,
+    int nIter, double gauche, double droit, double sigma, int lbfgs_maxiter,
+    int /* lbfgs_memory — fixed at compile time (m=10) */, double tol,
+    double merge_dist, int n_threads, const std::string &line_search,
+    const py::object &psf) {
   const LineSearchKind ls = parse_line_search(line_search);
   auto psf_mat = psf_to_mat<double>(psf); // one shared PSF for the batch
   const Mat<double> *psf_ptr = psf_mat ? &*psf_mat : nullptr;
@@ -446,6 +461,10 @@ run_sfw_batch(py::array_t<double> batch_np, py::array_t<double> reguls_np,
         batch_ptr + (static_cast<std::ptrdiff_t>(i) * frame_stride), Ny, Nx);
   }
   std::vector<double> reguls(reguls_ptr, reguls_ptr + n_frames);
+  for (int i = 0; i < n_frames; i++) {
+    validate_solver_inputs<double>(frames[i], reguls[i], nIter, gauche, droit,
+                                   sigma, lbfgs_maxiter, tol, merge_dist);
+  }
 
   py::gil_scoped_release release;
   return run_sfw_batch_impl<double>(
@@ -466,15 +485,20 @@ SFWResult run_sfw(py::object acquis_obj, double regul, int nIter, double gauche,
   const LineSearchKind ls = parse_line_search(line_search);
   if (dtype == "float64" || dtype == "f64" || dtype == "double") {
     auto k = psf_to_mat<double>(psf);
-    return run_sfw_impl<double>(py::cast<py::array_t<double>>(acquis_obj), regul,
-                                nIter, gauche, droit, sigma, lbfgs_maxiter, tol,
-                                merge_dist, ls, k ? &*k : nullptr);
+    return run_sfw_impl<double>(
+        py::cast<
+            py::array_t<double, py::array::c_style | py::array::forcecast>>(
+            acquis_obj),
+        regul, nIter, gauche, droit, sigma, lbfgs_maxiter, tol, merge_dist, ls,
+        k ? &*k : nullptr);
   }
   if (dtype == "float32" || dtype == "f32" || dtype == "float") {
     auto k = psf_to_mat<float>(psf);
-    return run_sfw_impl<float>(py::cast<py::array_t<float>>(acquis_obj), regul,
-                               nIter, gauche, droit, sigma, lbfgs_maxiter, tol,
-                               merge_dist, ls, k ? &*k : nullptr);
+    return run_sfw_impl<float>(
+        py::cast<py::array_t<float, py::array::c_style | py::array::forcecast>>(
+            acquis_obj),
+        regul, nIter, gauche, droit, sigma, lbfgs_maxiter, tol, merge_dist, ls,
+        k ? &*k : nullptr);
   }
   throw std::invalid_argument("dtype must be 'float32' or 'float64'");
 }
@@ -486,12 +510,10 @@ SFWResult run_sfw(py::object acquis_obj, double regul, int nIter, double gauche,
 // a sharper super-resolved look.
 
 template <std::floating_point T>
-Mat<T> render_impl(const py::array_t<T, py::array::c_style | py::array::forcecast>
-                       &a_arr,
-                   const py::array_t<T, py::array::c_style | py::array::forcecast>
-                       &x_arr,
-                   int N_out_y, int N_out_x, double gauche, double droit,
-                   double sigma) {
+Mat<T> render_impl(
+    const py::array_t<T, py::array::c_style | py::array::forcecast> &a_arr,
+    const py::array_t<T, py::array::c_style | py::array::forcecast> &x_arr,
+    int N_out_y, int N_out_x, double gauche, double droit, double sigma) {
   if (a_arr.ndim() != 1) {
     throw std::invalid_argument("a must be 1-D");
   }
@@ -522,7 +544,8 @@ py::array_t<T> eigen_to_numpy_rowmajor(const Mat<T> &img, int Ny, int Nx) {
   // Mat<T> is column-major by default; write into the numpy buffer via a
   // RowMajor Map so the result is in standard (row, col) numpy convention.
   py::array_t<T> out({Ny, Nx});
-  using RMat = Eigen::Matrix<T, Eigen::Dynamic, Eigen::Dynamic, Eigen::RowMajor>;
+  using RMat =
+      Eigen::Matrix<T, Eigen::Dynamic, Eigen::Dynamic, Eigen::RowMajor>;
   Eigen::Map<RMat>(out.mutable_data(), Ny, Nx) = img;
   return out;
 }
@@ -531,17 +554,16 @@ py::array render(py::object a_obj, py::object x_obj, int N_out_y, int N_out_x,
                  double gauche, double droit, double sigma,
                  const std::string &dtype) {
   if (dtype == "float64" || dtype == "f64" || dtype == "double") {
-    Mat<double> img = render_impl<double>(
-        py::cast<py::array_t<double>>(a_obj),
-        py::cast<py::array_t<double>>(x_obj), N_out_y, N_out_x, gauche, droit,
-        sigma);
+    Mat<double> img =
+        render_impl<double>(py::cast<py::array_t<double>>(a_obj),
+                            py::cast<py::array_t<double>>(x_obj), N_out_y,
+                            N_out_x, gauche, droit, sigma);
     return eigen_to_numpy_rowmajor<double>(img, N_out_y, N_out_x);
   }
   if (dtype == "float32" || dtype == "f32" || dtype == "float") {
-    Mat<float> img = render_impl<float>(
-        py::cast<py::array_t<float>>(a_obj),
-        py::cast<py::array_t<float>>(x_obj), N_out_y, N_out_x, gauche, droit,
-        sigma);
+    Mat<float> img = render_impl<float>(py::cast<py::array_t<float>>(a_obj),
+                                        py::cast<py::array_t<float>>(x_obj),
+                                        N_out_y, N_out_x, gauche, droit, sigma);
     return eigen_to_numpy_rowmajor<float>(img, N_out_y, N_out_x);
   }
   throw std::invalid_argument("dtype must be 'float32' or 'float64'");
@@ -553,9 +575,9 @@ py::array render(py::object a_obj, py::object x_obj, int N_out_y, int N_out_x,
 // own module_local SFWResult. The thin pybind wrapper that allocates the
 // numpy output buffer stays per-module.
 
-py::array render_splat_batch(const std::vector<SFWResult> &results,
-                             int N_out_y, int N_out_x, double gauche,
-                             double droit, double sigma, int n_threads,
+py::array render_splat_batch(const std::vector<SFWResult> &results, int N_out_y,
+                             int N_out_x, double gauche, double droit,
+                             double sigma, int n_threads,
                              double radius_sigmas) {
   if (N_out_y <= 0 || N_out_x <= 0) {
     throw std::invalid_argument("N_out_y and N_out_x must be > 0");
@@ -636,13 +658,18 @@ PYBIND11_MODULE(_cpp_sfw, m) {
       "objectives)\n"
       "                or 'HAGER_ZHANG' (more robust to the L1 kink at "
       "a=0).\n"
-      "psf           : optional (kh, kw) PSF stamp (kh<=Ny, kw<=Nx). When given,\n"
-      "                the forward model convolves with this kernel instead of\n"
+      "psf           : optional (kh, kw) PSF stamp (kh<=Ny, kw<=Nx). When "
+      "given,\n"
+      "                the forward model convolves with this kernel instead "
+      "of\n"
       "                the analytic Gaussian; `sigma` then only sets the\n"
-      "                merge_dist default. The stamp is embedded centred + sum-\n"
-      "                normalised. Its pixel scale must match the acquisition.\n\n"
+      "                merge_dist default. The stamp is embedded centred + "
+      "sum-\n"
+      "                normalised. Its pixel scale must match the "
+      "acquisition.\n\n"
       "FFT plans (FFTW_MEASURE) and the PSF are cached per-thread per unique\n"
-      "(Ny, Nx, gauche, droit, sigma, psf, dtype). SFWResult fields are always\n"
+      "(Ny, Nx, gauche, droit, sigma, psf, dtype). SFWResult fields are "
+      "always\n"
       "float64. SFWResult.runtime excludes plan/PSF setup time.");
 
   m.def(
@@ -652,11 +679,13 @@ PYBIND11_MODULE(_cpp_sfw, m) {
       py::arg("lbfgs_maxiter") = 50, py::arg("lbfgs_memory") = 10,
       py::arg("dtype") = "float64", py::arg("line_search") = "MORE_THUENTE",
       py::arg("nonneg") = false, py::arg("psf") = py::none(),
-      "Optimise amplitudes only, with positions fixed (the SFW convex step).\n\n"
+      "Optimise amplitudes only, with positions fixed (the SFW convex "
+      "step).\n\n"
       "Minimises L(a) = 0.5*||phi(a,x) - acquis||^2 + regul*||a||_1 over the\n"
       "amplitudes a, holding the positions x fixed.\n\n"
       "acquis        : (Ny, Nx) numpy array (float32 or float64); Ny, Nx even\n"
-      "x             : (K, 2) positions; column 0 = y (row), column 1 = x (col),\n"
+      "x             : (K, 2) positions; column 0 = y (row), column 1 = x "
+      "(col),\n"
       "                in physical units anchored at `gauche`\n"
       "regul         : L1 regularisation weight lambda\n"
       "a0            : optional (K,) initial amplitudes (default: all ones)\n"
@@ -668,10 +697,16 @@ PYBIND11_MODULE(_cpp_sfw, m) {
       "(m=10)\n"
       "dtype         : 'float32' or 'float64' (default 'float64')\n"
       "line_search   : 'MORE_THUENTE' (default) or 'HAGER_ZHANG'; see run_sfw\n"
-      "nonneg        : if True, clamp negative amplitudes to 0 after the solve\n"
+      "nonneg        : if True, constrain a >= 0. Negative amplitudes are\n"
+      "                dropped and the survivors refit, so the result is the\n"
+      "                minimiser over {a >= 0}, not a clamp of the free "
+      "solution\n"
       "psf           : optional (kh, kw) PSF stamp; see run_sfw\n\n"
+      "Raises ValueError if droit <= gauche, sigma <= 0, or any position in x\n"
+      "lies outside the grid.\n\n"
       "Returns a tuple (a, loss): a is a (K,) numpy array of optimised\n"
-      "amplitudes (same dtype as acquis); loss is the final objective value.");
+      "amplitudes in the `dtype` given above (NOT the dtype of acquis, which\n"
+      "is cast to it); loss is the final objective value.");
 
   m.def(
       "render", &render, py::arg("a"), py::arg("x"), py::arg("N_out_y"),
@@ -682,7 +717,8 @@ PYBIND11_MODULE(_cpp_sfw, m) {
       "x       : (n, 2) numpy array of positions; column 0 = y (row), column\n"
       "          1 = x (col), both in physical units anchored at `gauche`\n"
       "N_out_y : output grid height\n"
-      "N_out_x : output grid width — typically N_ech * super-resolution factor\n"
+      "N_out_x : output grid width — typically N_ech * super-resolution "
+      "factor\n"
       "sigma   : Gaussian render sigma in physical units (NOT the PSF sigma;\n"
       "          set to the localisation precision, e.g. PSF / 4..8)\n\n"
       "Returns an (N_out_y, N_out_x) numpy array. Uses the same scatter + FFT\n"
@@ -702,7 +738,8 @@ PYBIND11_MODULE(_cpp_sfw, m) {
       "                sigma; set to localisation precision, e.g. PSF / 4..8)\n"
       "n_threads     : worker threads (0 = hardware_concurrency)\n"
       "radius_sigmas : window half-width in σ (default 4 → >99.99 % mass)\n\n"
-      "Each atom is splatted onto a (2r+1)² window with r = ceil(radius_sigmas\n"
+      "Each atom is splatted onto a (2r+1)² window with r = "
+      "ceil(radius_sigmas\n"
       "· sigma_px), kernel normalised to sum=1 over the windowed support.\n"
       "Cost is O(F · N_atoms · (2r+1)²) — independent of N_out for fixed\n"
       "physical sigma — replacing the F × (N_out² · log N_out) FFT path.");

@@ -1,4 +1,3 @@
-# -*- coding: utf-8 -*-
 """Astronomy helpers: FITS I/O and JWST-PSF handling for the SFW backends.
 
 This module ports the JWST clump-detection workflow (originally the
@@ -290,6 +289,9 @@ def run_field_dependent(
     Parameters
     ----------
     image       : (Ny, Nx) acquisition.
+                  Both dimensions must be even because the C++ FFT backend
+                  requires even patches; pad explicitly before calling when
+                  needed so the edge-data policy remains caller-controlled.
     sigma_px_fn : callable ``(row_px, col_px) -> σ in image pixels``. NB: a bare
                   :class:`SigmaMap` is **not** a valid ``sigma_px_fn`` — it is
                   keyed on *detector* coordinates and takes an array of points,
@@ -314,13 +316,21 @@ def run_field_dependent(
     -------
     :class:`FieldResult` with positions in full-image pixel coordinates.
     """
-    from sfw import create_runner
+    from sfw import Grid, create_runner
 
     if (sigma_px_fn is None) == (psf_fn is None):
         raise ValueError("pass exactly one of sigma_px_fn or psf_fn")
 
     img = np.asarray(image, dtype=np.float64)
+    if img.ndim != 2:
+        raise ValueError(f"image must be 2-D, got shape {img.shape}")
     Ny, Nx = img.shape
+    if Ny < 2 or Nx < 2 or Ny % 2 != 0 or Nx % 2 != 0:
+        raise ValueError(
+            "run_field_dependent requires even Ny and Nx (both at least 2); "
+            "padding is intentionally left to the caller to avoid inventing "
+            "edge data"
+        )
     row_edges = np.linspace(0, Ny, n_patch[0] + 1).round().astype(int)
     col_edges = np.linspace(0, Nx, n_patch[1] + 1).round().astype(int)
 
@@ -341,7 +351,9 @@ def run_field_dependent(
             # extent (the C++ backend requires even Ny, Nx).
             r1 = r0 + _even(min(Ny, cr1 + overlap) - r0)
             c1 = c0 + _even(min(Nx, cc1 + overlap) - c0)
-            patch = img[r0:r1, c0:c1]
+            # Contiguous copy: a column-sliced view is not C-contiguous, and the
+            # C++ backend maps the buffer by raw pointer.
+            patch = np.ascontiguousarray(img[r0:r1, c0:c1])
             Nyp, Nxp = patch.shape
             if Nyp < 2 or Nxp < 2:
                 continue
@@ -368,9 +380,10 @@ def run_field_dependent(
             kw = dict(runner_kwargs)
             if kernel is not None:
                 kw["psf"] = kernel
-            run = create_runner(
-                Nyp, Nxp, 0.0, float(Nxp), sigma_px, backend=backend, **kw
-            )
+            # Pixel-unit domain: bounds [0, Nxp] make one grid unit one pixel,
+            # so sigma_px and the returned positions are already in pixels.
+            grid = Grid.from_bounds(0.0, float(Nxp), Nxp)
+            run = create_runner(grid, sigma_px, backend=backend, **kw)
             res = run(patch, regul)
             if res.n_spikes == 0:
                 continue
@@ -482,12 +495,25 @@ def _scatter_px(a, x_px, Ny, Nx) -> np.ndarray:
     return sp
 
 
+def _domain(grid, Nx: int, gauche: float, droit: float) -> tuple[float, float]:
+    """Resolve the (gauche, droit) pair from an optional :class:`sfw.Grid`.
+
+    These low-level mirrors keep the explicit scalars — ``Nx`` is right there in
+    the signature, so the pair is unambiguous here — and accept ``grid=`` so a
+    ``Grid`` built for the solver can drive them without manual conversion.
+    """
+    if grid is None:
+        return gauche, droit
+    return grid.bounds(Nx)
+
+
 def gaussian_forward(
     a: np.ndarray,
     x: np.ndarray,
     Ny: int,
     Nx: int,
     *,
+    grid=None,
     gauche: float = 0.0,
     droit: float = 1.0,
     sigma: float,
@@ -497,7 +523,10 @@ def gaussian_forward(
     Bilinear scatter onto the pixel grid + FFT convolution with the normalised
     Gaussian PSF (matches ``phi_fwd`` in ``cpp_sfw_common.hpp``). Used by the
     examples to compute residuals and dual certificates.
+
+    Pass either ``grid`` (a :class:`sfw.Grid`) or the ``gauche``/``droit`` pair.
     """
+    gauche, droit = _domain(grid, Nx, gauche, droit)
     sp = _scatter(a, x, Ny, Nx, gauche, droit)
     h_f = _psf_freq(Ny, Nx, gauche, droit, sigma)
     return np.fft.irfft2(h_f * np.fft.rfft2(sp), s=(Ny, Nx))
@@ -515,10 +544,9 @@ def _kernel_freq(Ny: int, Nx: int, kernel: np.ndarray) -> np.ndarray:
         raise ValueError("PSF kernel is larger than the frame (kh<=Ny, kw<=Nx)")
     h = np.zeros((Ny, Nx), dtype=np.float64)
     cy, cx = kh // 2, kw // 2
-    for a in range(kh):
-        i = (a - cy) % Ny
-        for b in range(kw):
-            h[i, (b - cx) % Nx] += kernel[a, b]
+    rows = (np.arange(kh) - cy) % Ny
+    cols = (np.arange(kw) - cx) % Nx
+    h[np.ix_(rows, cols)] = kernel
     total = h.sum()
     if not total > 0:
         raise ValueError("PSF kernel sums to zero")
@@ -533,6 +561,7 @@ def psf_forward(
     Nx: int,
     kernel: np.ndarray,
     *,
+    grid=None,
     gauche: float = 0.0,
     droit: float = 1.0,
 ) -> np.ndarray:
@@ -541,7 +570,10 @@ def psf_forward(
     Non-Gaussian analogue of :func:`gaussian_forward`; matches the C++ custom-PSF
     path (`psf=` in :func:`sfw.create_runner`). Use it to synthesise data with a
     real JWST PSF and to compute residuals of a custom-PSF reconstruction.
+
+    Pass either ``grid`` (a :class:`sfw.Grid`) or the ``gauche``/``droit`` pair.
     """
+    gauche, droit = _domain(grid, Nx, gauche, droit)
     sp = _scatter(a, x, Ny, Nx, gauche, droit)
     h_f = _kernel_freq(Ny, Nx, kernel)
     return np.fft.irfft2(h_f * np.fft.rfft2(sp), s=(Ny, Nx))
@@ -559,7 +591,9 @@ def prepare_psf_kernel(psf: np.ndarray, size: int | None = None) -> np.ndarray:
     if size is not None:
         size = int(size)
         if size % 2 == 0:
-            size += 1
+            size -= 1
+        if size < 1:
+            raise ValueError("size must permit at least a 1x1 odd PSF kernel")
         cy, cx = (np.array(psf.shape) - 1) // 2
         h = min(size, psf.shape[0]) // 2
         w = min(size, psf.shape[1]) // 2
@@ -624,6 +658,7 @@ def dual_certificate(
     a: np.ndarray,
     x: np.ndarray,
     *,
+    grid=None,
     gauche: float = 0.0,
     droit: float = 1.0,
     sigma: float,
@@ -639,6 +674,7 @@ def dual_certificate(
     """
     acquis = np.asarray(acquis, dtype=np.float64)
     Ny, Nx = acquis.shape
+    gauche, droit = _domain(grid, Nx, gauche, droit)
     model = gaussian_forward(a, x, Ny, Nx, gauche=gauche, droit=droit, sigma=sigma)
     residual = acquis - model
     h_f = _psf_freq(Ny, Nx, gauche, droit, sigma)
