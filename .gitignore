@@ -18,7 +18,9 @@ wheels/
 .DS_Store
 
 # Dev validation
-fig/
+fig/*
+!fig/reconstruction.png
+!fig/reconstruction_rect.png
 graph/
 *.html
 *.csv

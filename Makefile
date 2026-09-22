@@ -107,9 +107,9 @@ clean:
 # Public release sync.
 #
 # The private working tree (this repo) is the dev source of truth — full git
-# history, experimental commits, Claude co-authorship, large datasets. The
-# public `og-smlm` repo only sees the cleaned tree plus one tagged commit per
-# version, and is what PyPI + napari hub build from.
+# history, experimental commits, large datasets. The public `og-smlm` repo
+# only sees the cleaned tree plus one tagged commit per version, and is what
+# PyPI + napari hub build from.
 #
 # `make copy` rsyncs the tree into PUBLIC_DIR and rewrites the GitHub URLs in
 # pyproject.toml from the private slug to the public one. Commit + tag are
@@ -151,7 +151,6 @@ copy:
 	  --exclude='CLAUDE.md' \
 	  --exclude='datasets/' \
 	  --exclude='data_smlm/' \
-	  --exclude='fig/' \
 	  --exclude='experiments/' \
 	  --exclude='reconstructions/' \
 	  --exclude='checkpoints/' \

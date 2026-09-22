@@ -96,7 +96,8 @@ def smlm_quickstart() -> None:
     axes[1].set_title("Super-resolved render")
     axes[1].axis("off")
     plt.tight_layout()
-    out = Path("reconstruction.png")
+    out = Path("fig/reconstruction.png")
+    out.parent.mkdir(exist_ok=True)
     plt.savefig(out, dpi=150)
     print(f"Saved {out}")
 
@@ -156,7 +157,8 @@ def rectangular_demo() -> None:
     axes[1].set_title("Super-resolved render")
     axes[1].axis("off")
     plt.tight_layout()
-    out = Path("reconstruction_rect.png")
+    out = Path("fig/reconstruction_rect.png")
+    out.parent.mkdir(exist_ok=True)
     plt.savefig(out, dpi=150)
     print(f"Saved {out}")
 

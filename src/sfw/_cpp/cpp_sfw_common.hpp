@@ -308,12 +308,14 @@ struct CtxKey {
 };
 
 template <std::floating_point T> struct CtxCache {
-  CtxKey key{.Ny = 0,
-             .Nx = 0,
-             .gauche = 0.0,
-             .droit = 0.0,
-             .sigma = -1.0, // sigma = -1 never matches a real call
-             .psf_hash = 0};
+  CtxKey key{
+      .Ny = 0,
+      .Nx = 0,
+      .gauche = 0.0,
+      .droit = 0.0,
+      .sigma = -1.0, // sigma = -1 never matches a real call
+      .psf_hash = 0,
+  };
   std::unique_ptr<FFT2D<T>> f2d;
   MatC<T> h_f;
 };
@@ -328,8 +330,8 @@ template <std::floating_point T> inline uint64_t fnv1a_hash(const Mat<T> &m) {
     h *= 1099511628211ULL; // FNV prime
   }
   // Fold in the shape so two same-byte kernels of different shape differ.
-  h ^=
-      (static_cast<uint64_t>(m.rows()) << 32) ^ static_cast<uint64_t>(m.cols());
+  h ^= (static_cast<uint64_t>(m.rows()) << 32ULL) ^
+       static_cast<uint64_t>(m.cols());
   return h | 1ULL; // never 0 (0 is reserved for the Gaussian path)
 }
 
@@ -658,13 +660,14 @@ Bilerp<T> bilerp(const Mat<T> &p, double pi, double pj, int Ny, int Nx) {
   double p10 = p(idx.i0 + 1, idx.j0);
   double p01 = p(idx.i0, idx.j0 + 1);
   double p11 = p(idx.i0 + 1, idx.j0 + 1);
-  return {T((p00 * (1 - idx.di) * (1 - idx.dj)) +
-            (p10 * idx.di * (1 - idx.dj)) + (p01 * (1 - idx.di) * idx.dj) +
-            (p11 * idx.di * idx.dj)),
-          T((-p00 * (1 - idx.dj)) + (p10 * (1 - idx.dj)) - (p01 * idx.dj) +
-            (p11 * idx.dj)),
-          T((-p00 * (1 - idx.di)) - (p10 * idx.di) + (p01 * (1 - idx.di)) +
-            (p11 * idx.di))};
+  return {
+      T((p00 * (1 - idx.di) * (1 - idx.dj)) + (p10 * idx.di * (1 - idx.dj)) +
+        (p01 * (1 - idx.di) * idx.dj) + (p11 * idx.di * idx.dj)),
+      T((-p00 * (1 - idx.dj)) + (p10 * (1 - idx.dj)) - (p01 * idx.dj) +
+        (p11 * idx.dj)),
+      T((-p00 * (1 - idx.di)) - (p10 * idx.di) + (p01 * (1 - idx.di)) +
+        (p11 * idx.di)),
+  };
 }
 
 // ── Loss + gradient
@@ -1008,12 +1011,14 @@ SFWResult run_sfw_loop(const Mat<T> &acq, const ForwardModel<T> &model,
     xo[2ULL * static_cast<size_t>(i)] = double(x(i, 0));
     xo[(2ULL * static_cast<size_t>(i)) + 1] = double(x(i, 1));
   }
-  return {.a = ao,
-          .x = xo,
-          .n_spikes = ns,
-          .energy = nrj_hist,
-          .max_eta = max_val,
-          .runtime = rt};
+  return {
+      .a = ao,
+      .x = xo,
+      .n_spikes = ns,
+      .energy = nrj_hist,
+      .max_eta = max_val,
+      .runtime = rt,
+  };
 }
 
 // ── Parallel batch driver ────────────────────────────────────────────────────
@@ -1040,7 +1045,7 @@ std::vector<SFWResult> run_sfw_batch_impl(const std::vector<Mat<T>> &frames,
   std::vector<SFWResult> results(n_frames);
   std::atomic<int> cursor{0};
 
-  auto worker = [&]() {
+  auto worker = [&] {
     while (true) {
       int i = cursor.fetch_add(1, std::memory_order_relaxed);
       if (i >= n_frames) {
@@ -1172,15 +1177,17 @@ inline void render_splat_batch_raw(const std::vector<SFWResult> &results,
   for (int i = 0; i < n_frames; i++) {
     const auto &r = results[i];
     const int n = static_cast<int>(r.a.size());
-    views[i] = {.a = n > 0 ? r.a.data() : nullptr,
-                .x = n > 0 ? r.x.data() : nullptr,
-                .n = n};
+    views[i] = {
+        .a = n > 0 ? r.a.data() : nullptr,
+        .x = n > 0 ? r.x.data() : nullptr,
+        .n = n,
+    };
   }
   const size_t slice_stride =
       static_cast<size_t>(N_out_y) * static_cast<size_t>(N_out_x);
 
   std::atomic<int> cursor{0};
-  auto worker = [&]() {
+  auto worker = [&] {
     while (true) {
       int i = cursor.fetch_add(1, std::memory_order_relaxed);
       if (i >= n_frames) {

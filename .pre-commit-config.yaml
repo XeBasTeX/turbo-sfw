@@ -1,0 +1,15 @@
+repos:
+  - repo: https://github.com/astral-sh/ruff-pre-commit
+    rev: v0.15.18
+    hooks:
+      - id: ruff-check
+        args: [--fix]
+      - id: ruff-format
+
+  - repo: local
+    hooks:
+      - id: clang-format
+        name: clang-format
+        language: system
+        files: ^(src/sfw/_cpp/.*\.(c|cc|cpp|cxx|h|hh|hpp|hxx)|experiments/benchmark/bench_fft_vs_eigen\.cpp)$
+        entry: clang-format --dry-run --Werror

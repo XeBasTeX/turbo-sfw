@@ -19,7 +19,7 @@ concurrency:
 
 jobs:
   lint:
-    name: Lint (ruff + ty)
+    name: Lint (ruff + ty + clang-format)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
@@ -46,6 +46,40 @@ jobs:
 
       - name: ty check
         run: uv run ty check
+
+      - name: Install clang-format
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends clang-format
+
+      - name: clang-format --dry-run --Werror
+        run: make format-cpp-check
+
+  tidy:
+    name: clang-tidy (report only)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: System deps
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            clang-tidy libeigen3-dev libceres-dev libfftw3-dev ripgrep
+
+      - uses: astral-sh/setup-uv@v8.2.0
+        with:
+          enable-cache: true
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+
+      - name: Install dev extras (no project build)
+        run: uv sync --extra dev --no-install-project
+
+      # WarningsAsErrors is empty in .clang-tidy, so this reports without
+      # failing the build — matches `make tidy`'s local "report only" intent.
+      - name: clang-tidy
+        run: make tidy-all
 
   test:
     name: Test (${{ matrix.os }} · py${{ matrix.python-version }})
