@@ -50,7 +50,7 @@ def main() -> None:
     p.add_argument("--image", type=Path, default=_DATA / "crop_clumpy_no_bg.fits")
     p.add_argument("--filter", default="F444W")
     p.add_argument("--regul", type=float, default=8e-2)
-    p.add_argument("--max-spikes", type=int, default=200)
+    p.add_argument("--max-iter", type=int, default=200)
     p.add_argument("--psf-size", type=int, default=41)
     p.add_argument("--n-patch", type=int, nargs=2, default=[2, 2])
     p.add_argument("--overlap", type=int, default=16, help="patch halo (px)")
@@ -83,18 +83,20 @@ def main() -> None:
 
     # 1. Gaussian σ
     run_g = sfw.create_runner(
-        Ny, Nx, 0.0, 1.0, sigma, backend="cpp", max_spikes=args.max_spikes
+        sfw.Grid.unit(Nx), sigma, backend="cpp", max_iter=args.max_iter
     )
     rg = run_g(img, args.regul)
-    xg = np.asarray(rg.x).reshape(-1, 2)
+    xg = rg.positions
     resid_g = img - astro.gaussian_forward(rg.a, xg, Ny, Nx, sigma=sigma)
 
     # 2. True PSF (single)
     run_t = sfw.create_runner(
-        Ny, Nx, 0.0, 1.0, sigma, backend="cpp", max_spikes=args.max_spikes, psf=kernel_c
+        sfw.Grid.unit(Nx),
+        sfw.KernelPSF(kernel_c, sigma_px=sigma * Nx),
+        max_iter=args.max_iter,
     )
     rt = run_t(img, args.regul)
-    xt = np.asarray(rt.x).reshape(-1, 2)
+    xt = rt.positions
     resid_t = img - astro.psf_forward(rt.a, xt, Ny, Nx, kernel_c)
 
     # 3. True PSF, FoV-dependent (per patch)
@@ -104,7 +106,7 @@ def main() -> None:
         regul=args.regul,
         n_patch=(int(args.n_patch[0]), int(args.n_patch[1])),
         overlap=args.overlap,
-        max_spikes=args.max_spikes,
+        max_iter=args.max_iter,
     )
     resid_f = img - astro.field_model_psf(fr, Ny, Nx)
     sg = np.array([astro.fit_gaussian_sigma(k) for k in fr.patch_kernels])

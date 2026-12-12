@@ -42,7 +42,7 @@ def main() -> None:
     p.add_argument("--image", type=Path, default=_DATA / "large_cutout_nohdr.fits")
     p.add_argument("--filter", default="F444W")
     p.add_argument("--regul", type=float, default=8e-2)
-    p.add_argument("--max-spikes", type=int, default=300)
+    p.add_argument("--max-iter", type=int, default=300)
     p.add_argument("--n-patch", type=int, nargs=2, default=[2, 2])
     p.add_argument("--overlap", type=int, default=16)
     p.add_argument(
@@ -98,7 +98,7 @@ def main() -> None:
         regul=args.regul,
         n_patch=tuple(args.n_patch),
         overlap=args.overlap,
-        max_spikes=args.max_spikes,
+        max_iter=args.max_iter,
     )
     print(
         f"[+] Field-dependent: {fr.n_spikes} clumps, "
@@ -107,9 +107,9 @@ def main() -> None:
 
     # Single global σ at the image centre, for comparison.
     sig_center_px = sigma_px_fn(Ny / 2, Nx / 2)
-    sig_norm = astro.sigma_px_to_norm(sig_center_px, Nx)
+    sig_norm = sfw.Grid.unit(Nx).sigma_from_px(sig_center_px, Nx)
     run = sfw.create_runner(
-        Ny, Nx, 0.0, 1.0, sig_norm, backend="cpp", max_spikes=args.max_spikes
+        sfw.Grid.unit(Nx), sig_norm, backend="cpp", max_iter=args.max_iter
     )
     res = run(img, args.regul)
     print(f"[+] Single-σ ({sig_center_px:.2f} px): {res.n_spikes} clumps")

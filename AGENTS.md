@@ -46,18 +46,34 @@ uv run sfw-reconstruct stack.tif -o out.npz
 `src/sfw/` is the canonical src-layout package.
 
 - `src/sfw/_cpp/`: pybind11 SFW solvers: `_cpp_sfw` (cppoptlib) and
-  `_cpp_sfw_ceres` (Ceres). Shared implementation is in `cpp_sfw_common.hpp`.
-- `src/sfw/__init__.py`: public solver factories.
+  `_cpp_sfw_ceres` (Ceres). Shared C++20 backbone lives in modular `namespace
+  sfw` headers (`types.hpp`, `grid.hpp`, `fft.hpp`, `atoms.hpp`,
+  `forward_model.hpp`, `objective.hpp`, `sfw.hpp`, `splat.hpp`,
+  `pybind_common.hpp`), re-exported via `cpp_sfw_common.hpp`. Each extension
+  defines one `SolverBackend` traits struct; `pybind_common.hpp` builds the
+  identical Python bindings from it.
+- `src/sfw/__init__.py`: the public API, re-exported from the modules below.
+- `src/sfw/solver.py`: `create_runner` / `Runner`, `create_amplitude_optimizer`,
+  `SolverOptions` (backend-agnostic tuning), and the v0.1 deprecation shims.
+- `src/sfw/result.py`: `Reconstruction`, the backend-independent result type.
+- `src/sfw/grid.py`: `Grid`, the coordinate system and pixel conversions.
 - `src/sfw/astro.py`: FITS/JWST utilities and pure-NumPy forward models used
   as reconstruction test ground truth.
-- `src/sfw/psf.py`, `background.py`, and `render.py`: PSF estimation,
-  background estimation, and rendering utilities.
+- `src/sfw/psf.py`, `background.py`, and `render.py`: PSF models
+  (`GaussianPSF`, `KernelPSF`) and estimation, background estimation, and
+  rendering utilities.
+- `src/sfw/pipeline.py`: stack reconstruction (background subtraction,
+  per-frame regularisation, batching), shared by the CLI and Napari plugin.
 - `src/sfw/cli.py`: batch `sfw-reconstruct` CLI.
 - `src/sfw/_napari/`: optional Napari plugin.
 
 The reconstruction loop computes a dual certificate, selects a new atom,
 optimizes amplitudes, jointly refines positions and amplitudes, and prunes
-near-zero atoms.
+near-zero atoms. It stops on the signed certificate, on a repeated atom position,
+or at the iteration cap, and reports which in `Reconstruction.stop_reason`.
+
+After changing the solver or the pipeline, check accuracy against ground truth
+with `uv run python examples/bench_epfl_gt.py`.
 
 ## C++ changes
 

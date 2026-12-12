@@ -3,15 +3,22 @@
 # both extensions in place. Run `make help` to list targets.
 
 CLANG_TIDY ?= $(shell if command -v clang-tidy >/dev/null 2>&1; then command -v clang-tidy; elif command -v brew >/dev/null 2>&1 && test -x "$$(brew --prefix llvm)/bin/clang-tidy"; then echo "$$(brew --prefix llvm)/bin/clang-tidy"; else echo clang-tidy; fi)
-CLANG_FORMAT ?= $(shell if command -v clang-format >/dev/null 2>&1; then command -v clang-format; elif command -v brew >/dev/null 2>&1 && test -x "$$(brew --prefix llvm)/bin/clang-format"; then echo "$$(brew --prefix llvm)/bin/clang-format"; else echo clang-format; fi)
+# Pinned via uv rather than resolved from PATH/brew: distro clang-format
+# packages float (e.g. Ubuntu's apt build is a pre-18.1.0 snapshot) and can
+# disagree with the stable release on Unicode column-width handling, flagging
+# already-correctly-formatted lines as violations. Pinning one exact release
+# keeps `make format`/`make format-cpp-check` identical on every machine and CI.
+CLANG_FORMAT_VERSION := 18.1.8
+CLANG_FORMAT ?= uv run --no-project --with clang-format==$(CLANG_FORMAT_VERSION) clang-format
 CLANG_TIDY_EXTRA_ARGS ?= $(shell if test "$$(uname -s)" = Darwin && command -v xcrun >/dev/null 2>&1; then printf '%s %s' --extra-arg=-isysroot "--extra-arg=$$(xcrun --show-sdk-path)"; fi)
 CMAKE ?= cmake
 CLANG_TOOLS_BUILD_DIR ?= build/clang-tools
 UV_CACHE_DIR ?= .uv-cache
-# Keep every uv invocation self-contained.  This avoids permission issues with
-# per-user caches in sandboxed CI and makes the override above effective for
-# format, lint, test, and build targets as well as the clang tooling helpers.
+XDG_CACHE_HOME ?= $(CURDIR)/.cache
+# Keep tool caches inside the checkout. This also gives napari a writable cache
+# when tests run with a read-only home directory.
 export UV_CACHE_DIR
+export XDG_CACHE_HOME
 # clang-tidy needs pybind11's CMake package.  Add only that direct tooling
 # dependency so `make tidy` works after a plain checkout without pulling the
 # entire (Napari-heavy) dev extra into the project environment.
@@ -21,12 +28,13 @@ PYBIND11_CMAKE_DIR ?= $(shell UV_CACHE_DIR=$(UV_CACHE_DIR) uv run --with pybind1
 CPP_DIR       := src/sfw/_cpp
 CPP_NON_CERES := $(CPP_DIR)/cpp_sfw.cpp
 CPP_CERES     := $(CPP_DIR)/cpp_sfw_ceres.cpp
-CPP_FORMAT_SOURCES := $(CPP_NON_CERES) $(CPP_CERES) $(CPP_DIR)/cpp_sfw_common.hpp \
-                      experiments/benchmark/bench_fft_vs_eigen.cpp
+# wildcard: experiments/ is left out of the public repo, whose CI runs this too.
+CPP_FORMAT_SOURCES := $(CPP_NON_CERES) $(CPP_CERES) $(wildcard $(CPP_DIR)/*.hpp) \
+                      $(wildcard experiments/benchmark/bench_fft_vs_eigen.cpp)
 
 .PHONY: help format format-cpp format-cpp-check lint tidy tidy-ceres tidy-all \
         tidy-fix tidy-fix-ceres tidy-fix-all clang-tools-configure test test-all \
-        build clean copy
+        build clean copy copy-dry-run
 
 help:
 	@echo "Targets:"
@@ -43,6 +51,7 @@ help:
 	@echo "  test-all  — complete pytest suite, including GUI and slow integration tests"
 	@echo "  build     — rebuild both C++ extensions (editable install)"
 	@echo "  clean     — remove built .so files and CMake build dir"
+	@echo "  copy-dry-run — preview the public repo sync, including deletions"
 	@echo "  copy      — sync source tree to the public og-smlm repo"
 	@echo "              (override PUBLIC_DIR= / PUBLIC_REPO=)"
 
@@ -111,10 +120,12 @@ clean:
 # only sees the cleaned tree plus one tagged commit per version, and is what
 # PyPI + napari hub build from.
 #
-# `make copy` rsyncs the tree into PUBLIC_DIR and rewrites the GitHub URLs in
+# `make copy-dry-run` previews the rsync delta, including deletions.
+# `make copy` syncs the tree into PUBLIC_DIR and rewrites the GitHub URLs in
 # pyproject.toml from the private slug to the public one. Commit + tag are
 # left manual so you can inspect the delta before pushing:
 #
+#     make copy-dry-run
 #     make copy
 #     cd ../og-smlm
 #     git add .
@@ -132,30 +143,38 @@ clean:
 PUBLIC_DIR   ?= ../og-smlm
 PUBLIC_REPO  ?= XeBasTeX/turbo-sfw
 PRIVATE_REPO := XeBasTeX/og-smlm-private
+COPY_EXCLUDES := \
+  --exclude='.git/' \
+  --exclude='.venv/' \
+  --exclude='.uv-cache/' \
+  --exclude='.cache/' \
+  --exclude='.codegraph/' \
+  --exclude='build/' \
+  --exclude='dist/' \
+  --exclude='wheelhouse/' \
+  --exclude='__pycache__' \
+  --exclude='*.pyc' \
+  --exclude='.pytest_cache/' \
+  --exclude='.ruff_cache/' \
+  --exclude='.coverage' \
+  --exclude='.DS_Store' \
+  --exclude='.vscode/' \
+  --exclude='.claude/' \
+  --exclude='CLAUDE.md' \
+  --exclude='datasets/' \
+  --exclude='data_smlm/' \
+  --exclude='experiments/' \
+  --exclude='reconstructions/' \
+  --exclude='checkpoints/' \
+  --exclude='*.so'
+
+copy-dry-run:
+	@test -d "$(PUBLIC_DIR)" || { echo "Destination does not exist: $(PUBLIC_DIR)"; exit 1; }
+	rsync -ani --delete $(COPY_EXCLUDES) ./ "$(PUBLIC_DIR)/"
 
 copy:
 	@test -d "$(PUBLIC_DIR)" || mkdir -p "$(PUBLIC_DIR)"
-	rsync -a --delete \
-	  --exclude='.git/' \
-	  --exclude='.venv/' \
-	  --exclude='build/' \
-	  --exclude='dist/' \
-	  --exclude='wheelhouse/' \
-	  --exclude='__pycache__' \
-	  --exclude='*.pyc' \
-	  --exclude='.pytest_cache/' \
-	  --exclude='.ruff_cache/' \
-	  --exclude='.DS_Store' \
-	  --exclude='.vscode/' \
-	  --exclude='.claude/' \
-	  --exclude='CLAUDE.md' \
-	  --exclude='datasets/' \
-	  --exclude='data_smlm/' \
-	  --exclude='experiments/' \
-	  --exclude='reconstructions/' \
-	  --exclude='checkpoints/' \
-	  --exclude='*.so' \
-	  ./ "$(PUBLIC_DIR)/"
+	rsync -a --delete $(COPY_EXCLUDES) ./ "$(PUBLIC_DIR)/"
 	@# Rewrite project URLs so PyPI metadata + napari hub link to the public
 	@# repo instead of the private one. -i.bak + rm for BSD/GNU sed portability.
 	sed -i.bak 's|github.com/$(PRIVATE_REPO)|github.com/$(PUBLIC_REPO)|g' \

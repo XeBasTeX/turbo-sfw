@@ -41,12 +41,10 @@ def _even(n: int) -> int:
     return n if n % 2 == 0 else n - 1
 
 
-def _run(img, Ny, Nx, sigma, regul, max_spikes):
-    run = sfw.create_runner(
-        Ny, Nx, 0.0, 1.0, sigma, backend="cpp", max_spikes=max_spikes
-    )
+def _run(img, Ny, Nx, sigma, regul, max_iter):
+    run = sfw.create_runner(sfw.Grid.unit(Nx), sigma, backend="cpp", max_iter=max_iter)
     res = run(img, regul)
-    a, x = np.asarray(res.a), np.asarray(res.x)
+    a, x = np.asarray(res.a), res.positions
     residual = img - astro.gaussian_forward(a, x, Ny, Nx, sigma=sigma)
     eta = astro.dual_certificate(img, a, x, sigma=sigma, regul=regul)
     return res, residual, float(np.abs(eta).max())
@@ -71,7 +69,7 @@ def main() -> None:
     p.add_argument("--image", type=Path, default=_DATA / "crop_clumpy_no_bg.fits")
     p.add_argument("--fwhm", type=float, default=5.0, help="naive PSF FWHM (px)")
     p.add_argument("--regul", type=float, default=8e-2)
-    p.add_argument("--max-spikes", type=int, default=200)
+    p.add_argument("--max-iter", type=int, default=200)
     p.add_argument("--filter", default="F444W")
     p.add_argument("--detector-position", type=float, nargs=2, default=[1024.0, 1024.0])
     p.add_argument(
@@ -86,19 +84,19 @@ def main() -> None:
 
     # A — naive guess
     sig_a_px = args.fwhm / 2.3548
-    sig_a = astro.sigma_px_to_norm(sig_a_px, Nx)
+    sig_a = sfw.Grid.unit(Nx).sigma_from_px(sig_a_px, Nx)
 
     # B — JWST-PSF fit
     sig_b_px, label_b = _jwst_sigma_px(args, Nx)
-    sig_b = astro.sigma_px_to_norm(sig_b_px, Nx)
+    sig_b = sfw.Grid.unit(Nx).sigma_from_px(sig_b_px, Nx)
 
     print(
         f"[A] naive   : FWHM={args.fwhm} px -> σ={sig_a_px:.3f} px  (σ_norm={sig_a:.4f})"
     )
     print(f"[B] {label_b:<12}: σ={sig_b_px:.3f} px  (σ_norm={sig_b:.4f})")
 
-    res_a, resid_a, eta_a = _run(img, Ny, Nx, sig_a, args.regul, args.max_spikes)
-    res_b, resid_b, eta_b = _run(img, Ny, Nx, sig_b, args.regul, args.max_spikes)
+    res_a, resid_a, eta_a = _run(img, Ny, Nx, sig_a, args.regul, args.max_iter)
+    res_b, resid_b, eta_b = _run(img, Ny, Nx, sig_b, args.regul, args.max_iter)
 
     def rms(r):
         return float(np.sqrt(np.mean(r**2)))
@@ -115,14 +113,14 @@ def main() -> None:
     fig, axes = plt.subplots(2, 2, figsize=(11, 10))
     sfw.render.plot_overlay(
         res_a.a,
-        res_a.x,
+        res_a.positions,
         img,
         ax=axes[0, 0],
         title=f"A: naive FWHM={args.fwhm}px ({res_a.n_spikes} clumps)",
     )
     sfw.render.plot_overlay(
         res_b.a,
-        res_b.x,
+        res_b.positions,
         img,
         ax=axes[0, 1],
         title=f"B: {label_b} ({res_b.n_spikes} clumps)",

@@ -21,8 +21,8 @@ def estimate_background(frame: np.ndarray) -> BackgroundEstimate:
     Returns
     -------
     BackgroundEstimate
-        .level     — median background intensity (use for subtraction)
-        .noise_std — median RMS of the background (use for adaptive λ)
+        .level     : median background intensity (use for subtraction)
+        .noise_std : median RMS of the background (use for adaptive λ)
     """
     box = (max(frame.shape[0] // 8, 4), max(frame.shape[1] // 8, 4))
     bkg = Background2D(frame, box_size=box, bkg_estimator=MedianBackground())

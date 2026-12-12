@@ -14,7 +14,7 @@ pitch stays isotropic::
 
 so ``droit`` only means something once ``Nx`` is known: the same ``droit=1.0``
 denotes a different physical pixel size on a 64-wide frame than on a 256-wide
-one.  Storing the *pitch* instead makes the grid resolution-independent — one
+one.  Storing the *pitch* instead makes the grid resolution-independent: one
 ``Grid`` can be reused across frame sizes and ``sigma`` keeps its meaning.
 ``bounds()`` recovers ``(gauche, droit)`` for whatever ``Nx`` is at hand.
 
@@ -29,15 +29,25 @@ sigma_px=1.47, same merge distance in pixels) recovered 5 vs. 8 atoms, with the
 shared atoms agreeing to ~0.05 px.  A physical pitch is well suited to
 *expressing* results in nm; it is not free to solve in.
 
-To map positions back to pixel indices use ``sfw.render.measure_to_pixels``,
-which also handles the row axis's ``[0, Ny/Nx]`` domain.
+To map positions to pixel indices use :meth:`Grid.to_pixels` (or
+``Reconstruction.to_pixels``), which also handles the row axis's
+``[0, Ny/Nx]`` domain.
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass
 
+import numpy as np
+
 __all__ = ["Grid"]
+
+
+def _frame_shape(shape) -> tuple[int, int]:
+    ny, nx = (int(n) for n in tuple(shape)[-2:])
+    if ny < 2 or nx < 2:
+        raise ValueError(f"frame shape must be at least 2x2, got {(ny, nx)}")
+    return ny, nx
 
 
 @dataclass(frozen=True)
@@ -93,7 +103,7 @@ class Grid:
     # ── derived geometry ─────────────────────────────────────────────────────
 
     def bounds(self, Nx: int) -> tuple[float, float]:
-        """``(gauche, droit)`` for an ``Nx``-wide frame — what the backend wants."""
+        """``(gauche, droit)`` for an ``Nx``-wide frame, as the backend takes them."""
         if Nx < 2:
             raise ValueError(f"Nx must be >= 2, got {Nx}")
         return self.origin, self.origin + self.pitch * (Nx - 1)
@@ -113,6 +123,32 @@ class Grid:
         gauche, droit = self.bounds(Nx)
         return {"gauche": gauche, "droit": droit}
 
+    # ── position conversion ──────────────────────────────────────────────────
+
+    def to_pixels(self, positions, shape: tuple[int, int]) -> np.ndarray:
+        """Map ``(K, 2)`` ``[y, x]`` positions to continuous ``[row, col]`` pixels.
+
+        Uses the backend's convention: pixel centres ``0 .. N-1`` span the
+        column axis ``[origin, origin + pitch*(Nx-1)]`` and the row axis
+        ``[origin, row_bound(Ny, Nx)]``. For a rectangular frame the row step
+        therefore differs slightly from ``pitch`` (see :meth:`row_bound`).
+        """
+        ny, nx = _frame_shape(shape)
+        pos = np.asarray(positions, dtype=np.float64).reshape(-1, 2)
+        range_y = self.row_bound(ny, nx) - self.origin
+        rows = (pos[:, 0] - self.origin) * (ny - 1) / range_y
+        cols = (pos[:, 1] - self.origin) / self.pitch
+        return np.column_stack((rows, cols))
+
+    def from_pixels(self, pixels, shape: tuple[int, int]) -> np.ndarray:
+        """Inverse of :meth:`to_pixels`: ``[row, col]`` pixels to ``[y, x]``."""
+        ny, nx = _frame_shape(shape)
+        px = np.asarray(pixels, dtype=np.float64).reshape(-1, 2)
+        range_y = self.row_bound(ny, nx) - self.origin
+        ys = self.origin + px[:, 0] * range_y / (ny - 1)
+        xs = self.origin + px[:, 1] * self.pitch
+        return np.column_stack((ys, xs))
+
     # ── unit conversion ──────────────────────────────────────────────────────
 
     def sigma_from_px(self, sigma_px: float, Nx: int) -> float:
@@ -120,11 +156,16 @@ class Grid:
 
         Deliberately *not* ``sigma_px * pitch``.  The backend samples the PSF on
         a periodic grid of ``Nx`` points spanning ``range_x`` (``build_psf`` in
-        ``cpp_sfw_common.hpp``), so one pixel of PSF width is ``range_x / Nx``,
+        ``_cpp/forward_model.hpp``), so one pixel of PSF width is ``range_x / Nx``,
         whereas positions are scattered with a pitch of ``range_x / (Nx-1)``.
-        The two conventions differ by ``(Nx-1)/Nx`` — 0.4 % at Nx=256.  This
+        The two conventions differ by a factor ``(Nx-1)/Nx``, 0.4 % at Nx=256.  This
         reproduces the backend's convention exactly rather than papering over
         it; changing it would shift every existing reconstruction.
         """
         _, droit = self.bounds(Nx)
         return float(sigma_px) * (droit - self.origin) / Nx
+
+    def sigma_to_px(self, sigma: float, Nx: int) -> float:
+        """Inverse of :meth:`sigma_from_px`."""
+        _, droit = self.bounds(Nx)
+        return float(sigma) * Nx / (droit - self.origin)

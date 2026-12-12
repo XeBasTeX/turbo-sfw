@@ -1,39 +1,54 @@
-"""Smoke test for the ``sfw-reconstruct`` CLI.
-
-Writes a tiny synthetic 2-frame TIFF, invokes the CLI in-process, and
-checks the .npz output for the expected keys and non-trivial content.
-"""
+"""Tests for the ``sfw-reconstruct`` CLI."""
 
 from __future__ import annotations
 
 import numpy as np
 import pytest
+from _helpers import closest_dist, gaussian_stack, make_synth_frame, pedestal_stack
+
+N = 32
+SIGMA_PX = 1.5
+SIGMA = SIGMA_PX / N
+SIGMA_PEDESTAL = 0.03  # the pedestal stack from _helpers
 
 
-def _synth_frame(N: int = 32, sigma_px: float = 1.5, n_spikes: int = 2, seed: int = 0):
-    grid = np.linspace(0, 1, N, dtype=np.float32)
-    X, Y = np.meshgrid(grid, grid, indexing="ij")
-    sigma = sigma_px / N
-    rng = np.random.default_rng(seed)
-    img = np.zeros((N, N), dtype=np.float32)
-    for _ in range(n_spikes):
-        x0, y0 = rng.uniform(0.2, 0.8, size=2)
-        img += np.exp(-((X - x0) ** 2 + (Y - y0) ** 2) / (2 * sigma**2))
-    img += 0.01 * rng.standard_normal((N, N)).astype(np.float32)
-    return img
+def _spots(seed: int, n_spikes: int = 2) -> np.ndarray:
+    return np.random.default_rng(seed).uniform(0.2, 0.8, size=(n_spikes, 2))
 
 
-def test_cli_writes_npz(tmp_path):
+def _frame(positions: np.ndarray, seed: int) -> np.ndarray:
+    # The generator's peak is 1/(2πσ²) ≈ 0.07 here, so 7e-4 noise is ~1 %.
+    return make_synth_frame(
+        positions, np.ones(len(positions)), N=N, sigma=SIGMA, noise=7e-4, seed=seed
+    )
+
+
+def _write_tiff(path, stack):
     tifffile = pytest.importorskip("tifffile")
+    # Specify grayscale explicitly so tifffile does not interpret a short
+    # stack as planar RGB.
+    tifffile.imwrite(
+        str(path),
+        np.asarray(stack, dtype=np.float32),
+        photometric="minisblack",
+        planarconfig="separate",
+    )
+
+
+@pytest.fixture
+def main():
+    pytest.importorskip("tifffile")
     from sfw.cli import main
 
-    stack = np.stack([_synth_frame(seed=s) for s in range(3)])
-    inp = tmp_path / "stack.tif"
-    out = tmp_path / "out.npz"
-    # Specify the grayscale stack layout explicitly.  Without these options,
-    # tifffile currently interprets a three-frame stack as planar RGB, but
-    # will change that default in a future release.
-    tifffile.imwrite(str(inp), stack, photometric="minisblack", planarconfig="separate")
+    return main
+
+
+def test_cli_writes_npz(tmp_path, main):
+    truths = [_spots(seed) for seed in range(4)]
+    stack = np.stack([_frame(pos, seed) for seed, pos in enumerate(truths)])
+    # The output directory does not exist yet and must be created.
+    inp, out = tmp_path / "stack.tif", tmp_path / "deep" / "er" / "out.npz"
+    _write_tiff(inp, stack)
 
     rc = main(
         [
@@ -41,23 +56,159 @@ def test_cli_writes_npz(tmp_path):
             "--output",
             str(out),
             "--sigma",
-            f"{1.5 / 32}",
-            "--max-spikes",
+            f"{SIGMA}",
+            "--max-iter",
             "10",
             "--backend",
             "cpp",
             "--n-threads",
             "1",
             "--batch-size",
-            "1",
+            "3",
         ]
     )
 
     assert rc == 0
-    assert out.exists()
     data = np.load(out)
-    assert set(data.files) == {"a", "x", "frame_idx"}
-    assert data["a"].ndim == 1
-    assert data["x"].ndim == 2 and data["x"].shape[-1] == 2
-    if len(data["frame_idx"]):
-        assert data["frame_idx"].max() <= 2
+    assert set(data.files) == {"a", "x", "pixels", "frame_idx"}
+    a, x, frame_idx = data["a"], data["x"], data["frame_idx"]
+    # Unit grid: [0, 1] positions are pixel indices scaled by 1 / (N - 1).
+    np.testing.assert_allclose(data["pixels"], x * (N - 1), rtol=1e-5, atol=1e-4)
+    assert a.dtype == x.dtype == np.float32
+    assert a.ndim == 1 and x.ndim == 2 and x.shape[1] == 2 and frame_idx.ndim == 1
+    assert len(a) == len(x) == len(frame_idx) > 0
+    assert np.all(np.isfinite(a)) and np.all(np.isfinite(x))
+    assert np.all((frame_idx >= 0) & (frame_idx < len(stack)))
+    assert set(frame_idx) == set(range(len(stack)))
+    for i, positions in enumerate(truths):
+        for position in positions:
+            assert closest_dist(x[frame_idx == i], position) < 3.0 / N
+
+
+def test_cli_estimates_sigma_when_omitted(tmp_path, main, capsys):
+    """Without --sigma/--sigma-px the CLI estimates the PSF width in pixels."""
+    inp, out = tmp_path / "stack.tif", tmp_path / "out.npz"
+    _write_tiff(inp, gaussian_stack(3, 15, sigma_px=1.5, N=128))
+
+    assert main([str(inp), "-o", str(out), "--n-threads", "1"]) == 0
+
+    printed = capsys.readouterr().out
+    sigma_px = float(printed.split("[+] Sigma = ")[1].split()[0])
+    assert sigma_px == pytest.approx(1.5, rel=0.1)
+    assert len(np.load(out)["a"]) > 0
+
+
+def test_cli_uses_the_given_sigma(tmp_path, main, capsys):
+    inp, out = tmp_path / "stack.tif", tmp_path / "out.npz"
+    _write_tiff(inp, [_frame(_spots(0), 0)])
+
+    assert main([str(inp), "-o", str(out), "--sigma", f"{SIGMA}"]) == 0
+
+    printed = capsys.readouterr().out
+    assert float(printed.split("[+] Sigma = ")[1].split()[0]) == pytest.approx(
+        SIGMA,
+        abs=5e-5,  # printed with 4 decimals
+    )
+
+
+def test_cli_subtracts_background(tmp_path, main):
+    """The CLI must go through the same background-subtracting pipeline."""
+    inp, out = tmp_path / "stack.tif", tmp_path / "out.npz"
+    _write_tiff(inp, pedestal_stack(sigma=SIGMA_PEDESTAL))
+    assert main([str(inp), "-o", str(out), "--sigma", f"{SIGMA_PEDESTAL}"]) == 0
+    counts = np.bincount(np.load(out)["frame_idx"], minlength=4)
+    assert np.all(counts >= 3) and np.all(counts <= 5), counts
+
+
+def test_cli_n_frames_limits_the_stack(tmp_path, main):
+    stack = np.stack([_frame(_spots(seed), seed) for seed in range(4)])
+    inp, out = tmp_path / "stack.tif", tmp_path / "out.npz"
+    _write_tiff(inp, stack)
+
+    rc = main([str(inp), "-o", str(out), "--sigma", f"{SIGMA}", "--n-frames", "2"])
+
+    assert rc == 0
+    assert set(np.load(out)["frame_idx"]) == {0, 1}
+
+
+def test_cli_warns_when_frames_hit_the_spike_cap(tmp_path, main, capsys):
+    """A cap of one spike on a two-source frame must be surfaced to the user."""
+    inp, out = tmp_path / "stack.tif", tmp_path / "out.npz"
+    _write_tiff(inp, [_frame(_spots(0), 0)])
+
+    rc = main([str(inp), "-o", str(out), "--sigma", f"{SIGMA}", "--max-iter", "1"])
+
+    assert rc == 0
+    assert "reached --max-iter" in capsys.readouterr().err
+    assert len(np.load(out)["a"]) == 1
+
+
+# ── error paths ──────────────────────────────────────────────────────────────
+
+
+def test_cli_missing_input_returns_2(tmp_path, main, capsys):
+    out = tmp_path / "out.npz"
+    assert main([str(tmp_path / "nope.tif"), "-o", str(out)]) == 2
+    assert "not found" in capsys.readouterr().err
+    assert not out.exists()
+
+
+@pytest.mark.parametrize(
+    ("extra", "message"),
+    [
+        (["--n-frames", "0"], "--n-frames must be > 0"),
+        # A negative count used to slice frames off the end silently.
+        (["--n-frames", "-1"], "--n-frames must be > 0"),
+        (["--batch-size", "0"], "--batch-size must be > 0"),
+        (["--max-iter", "0"], "--max-iter must be > 0"),
+        (["--max-iter", "2", "--max-spikes", "2"], "alias of --max-iter"),
+        (["--n-threads", "-1"], "--n-threads must be >= 0"),
+        (["--pitch", "1.0", "--gauche", "0"], "conflicts"),
+    ],
+)
+def test_cli_rejects_invalid_options(tmp_path, main, extra, message):
+    inp, out = tmp_path / "stack.tif", tmp_path / "out.npz"
+    _write_tiff(inp, [_frame(_spots(0), 0)])
+
+    with pytest.raises(SystemExit, match=message):
+        main([str(inp), "-o", str(out), "--sigma", f"{SIGMA}", *extra])
+    assert not out.exists()
+
+
+def test_cli_asks_for_sigma_when_it_cannot_be_estimated(tmp_path, main):
+    inp, out = tmp_path / "noise.tif", tmp_path / "out.npz"
+    noise = np.random.default_rng(0).normal(0.0, 1.0, (3, 64, 64))
+    _write_tiff(inp, noise)
+
+    with pytest.raises(SystemExit, match="Pass --sigma-px explicitly"):
+        main([str(inp), "-o", str(out)])
+
+
+def test_cli_rejects_four_dimensional_tiff(tmp_path, main):
+    inp, out = tmp_path / "hyper.tif", tmp_path / "out.npz"
+    tifffile = pytest.importorskip("tifffile")
+    tifffile.imwrite(str(inp), np.zeros((2, 2, 16, 16), dtype=np.float32))
+
+    with pytest.raises(ValueError, match="2D or 3D"):
+        main([str(inp), "-o", str(out), "--sigma", "0.03"])
+
+
+def test_cli_sigma_px_matches_sigma_in_grid_units(tmp_path, main):
+    """--sigma-px is the pixel form of --sigma on the default unit grid."""
+    inp = tmp_path / "stack.tif"
+    _write_tiff(inp, [_frame(_spots(0), 0)])
+    outs = tmp_path / "grid.npz", tmp_path / "px.npz"
+    assert main([str(inp), "-o", str(outs[0]), "--sigma", f"{SIGMA}"]) == 0
+    assert main([str(inp), "-o", str(outs[1]), "--sigma-px", f"{SIGMA * N}"]) == 0
+    np.testing.assert_allclose(np.load(outs[0])["x"], np.load(outs[1])["x"], atol=1e-6)
+
+
+def test_cli_max_spikes_is_a_deprecated_alias(tmp_path, main, capsys):
+    inp, out = tmp_path / "stack.tif", tmp_path / "out.npz"
+    _write_tiff(inp, [_frame(_spots(0), 0)])
+    assert (
+        main([str(inp), "-o", str(out), "--sigma", f"{SIGMA}", "--max-spikes", "1"])
+        == 0
+    )
+    assert "--max-spikes is deprecated" in capsys.readouterr().err
+    assert len(np.load(out)["a"]) == 1

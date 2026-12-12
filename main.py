@@ -46,46 +46,34 @@ def smlm_quickstart() -> None:
     # Background subtraction and regularization.
     bg = estimate_background(frame)
     frame_sub = frame - bg.level
-    regul = 1e-4 * bg.noise_std
+    regul = sfw.DEFAULT_LAMBDA_SCALE * bg.noise_std
     print(
         f"Background: level={bg.level:.4f}, noise_std={bg.noise_std:.4f}, λ={regul:.2e}"
     )
 
-    # PSF parameter (EPFL benchmark: pixel = 100 nm, PSF σ ≈ 128 nm). sigma is
-    # expressed in normalized [0, 1] domain units (i.e., sigma_px / Nx).
+    # PSF width (EPFL benchmark: pixel = 100 nm, PSF σ ≈ 128 nm).
     PIXEL_NM = 100.0
     SIGMA_NM = 127.7
-    sigma = SIGMA_NM / PIXEL_NM / Nx  # ≈ 0.010 for a 128×128 frame
-    print(f"PSF sigma: {sigma:.4f} normalized  ({SIGMA_NM:.1f} nm)")
+    psf = sfw.GaussianPSF(sigma_px=SIGMA_NM / PIXEL_NM)
+    print(f"PSF sigma: {psf.sigma_px:.3f} px  ({SIGMA_NM:.1f} nm)")
 
-    run = sfw.create_runner(
-        sfw.Grid.unit(Nx),
-        sigma,
-        backend="cpp",  # "ceres" also works on macOS ARM
-        max_spikes=160,
-    )
+    # Unit grid: positions come back in [0, 1] along the columns.
+    grid = sfw.Grid.unit(Nx)
+    run = sfw.create_runner(grid, psf, backend="cpp")  # or "ceres"
 
     result = run(frame_sub, regul=regul)
     print(
         f"Found {result.n_spikes} molecules  "
-        f"max_eta={result.max_eta:.3f} ({'converged' if result.max_eta < 1.0 else 'not converged'})"
+        f"stop_reason={result.stop_reason} max_eta={result.max_eta:.3f}"
         f"  runtime={result.runtime:.2f} s"
     )
 
-    # result.x — flattened positions, reshape to (n_spikes, 2); columns are [y, x].
-    positions = np.array(result.x).reshape(result.n_spikes, 2)
-    amplitudes = np.array(result.a)
-
-    # Render super-resolved image.
-    render_sigma = sigma / 4  # sharper than acquisition PSF
-    img = render.gaussian_image(
-        amplitudes, positions, N=4 * Nx, sigma=render_sigma, N_y=4 * Ny
-    )
+    # Render a super-resolved image, sharper than the acquisition PSF.
+    img = render.splat(result, sigma_px=psf.sigma_px / 4, upsample=4)
     print(f"Super-resolved image: {img.shape}")
 
-    # Convert positions to pixel coordinates with the (N-1)/range convention the
-    # backend and renderer share (a bare *Nx / *Ny would mislocate the points).
-    rows, cols = render.measure_to_pixels(positions, Ny, Nx)
+    # [row, col] source pixels, for overlaying on the frame.
+    rows, cols = result.to_pixels().T
 
     _, axes = plt.subplots(1, 2, figsize=(11, 5))
     axes[0].imshow(frame, cmap="gray", origin="upper")
@@ -112,32 +100,28 @@ def rectangular_demo() -> None:
     """
     print("\n--- Rectangular frame (synthetic) ---")
     Ny, Nx = 128, 256
-    sigma = 1.5 / Nx  # ≈ 1.5 px PSF, in normalized (column-axis) units
+    grid = sfw.Grid.unit(Nx)
+    psf = sfw.GaussianPSF(1.5)
 
     # Ground-truth spikes in PIXEL coords (deliberately asymmetric: col can run
     # up to 255 while row stops at 127, so a transpose would be obvious).
     gt_px = np.array(
         [[30.0, 200.0], [90.0, 50.0], [64.0, 128.0], [20.0, 240.0], [110.0, 20.0]]
     )
-    # Pixel → domain units (inverse of measure_to_pixels with extent=(0,1)).
-    range_y = Ny / Nx
-    gt_dom = np.column_stack([gt_px[:, 0] * range_y / (Ny - 1), gt_px[:, 1] / (Nx - 1)])
+    gt_dom = grid.from_pixels(gt_px, (Ny, Nx))
     amps = np.ones(len(gt_px))
+    sigma = grid.sigma_from_px(psf.sigma_px, Nx)
+    acquis = astro.gaussian_forward(amps, gt_dom, Ny, Nx, grid=grid, sigma=sigma)
 
-    acquis = astro.gaussian_forward(amps, gt_dom, Ny, Nx, sigma=sigma)
-
-    run = sfw.create_runner(Ny, Nx, 0.0, 1.0, sigma=sigma, backend="cpp", max_spikes=32)
+    run = sfw.create_runner(grid, psf, max_iter=32)
     result = run(acquis, regul=1e-3)
-    amp = np.array(result.a)
-    pos = np.array(result.x).reshape(-1, 2)
     # Drop the occasional near-zero atom SFW leaves on the flat amplitude ridge.
-    keep = amp > 1e-2 * amp.max()
-    amp, pos = amp[keep], pos[keep]
-    rows, cols = render.measure_to_pixels(pos, Ny, Nx)
+    keep = result.a > 1e-2 * result.a.max()
+    rec_px = result.to_pixels()[keep]
+    rows, cols = rec_px.T
     print(f"Recovered {keep.sum()} spikes (ground truth: {len(gt_px)})")
 
     # Match each recovered spike to the nearest ground-truth pixel and report error.
-    rec_px = np.column_stack([rows, cols])
     for gr, gc in gt_px:
         d = np.hypot(rec_px[:, 0] - gr, rec_px[:, 1] - gc)
         k = int(np.argmin(d))
@@ -147,7 +131,7 @@ def rectangular_demo() -> None:
             f"err={d[k]:.2f} px"
         )
 
-    img = render.gaussian_image(amp, pos, N=4 * Nx, sigma=sigma / 2, N_y=4 * Ny)
+    img = render.splat(result, sigma_px=psf.sigma_px / 2, upsample=4)
     _, axes = plt.subplots(1, 2, figsize=(12, 4))
     axes[0].imshow(acquis, cmap="gray", origin="upper")
     axes[0].scatter(cols, rows, s=30, c="r", marker="+")

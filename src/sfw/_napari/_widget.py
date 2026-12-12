@@ -1,240 +1,505 @@
-"""magicgui widget for the OG-SMLM napari plugin.
+"""napari widget for the OG-SMLM plugin.
 
-Takes an Image layer (a TIFF stack) plus a few hyperparameters and adds
-two new Image layers:
+Takes an Image layer (a frame or a stack) and adds two Image layers:
 
-- "SFW super-res (per-frame)" — 3D, follows the time slider
-- "SFW super-res (sum)" — 2D accumulated projection, hidden by default
+- "SFW per-frame — <source>": one super-resolved image per frame;
+- "SFW sum — <source>": their sum, hidden by default.
 
-The compute runs inside a ``napari.qt.threading.thread_worker`` so the UI
-stays responsive during background estimation, the SFW batch call, and
-the per-frame render. Reconstruction is a generator that yields once per
-rendered frame, driving the napari progress bar.
-
-Heavy imports (the C++ extension, sfw.background, the threading helpers)
-are deferred to the function body so napari can introspect the manifest
-without paying for the solver setup.
+Solving and rendering run in a napari ``thread_worker`` so the viewer stays
+responsive. They are plain generators (:func:`reconstruct`, :func:`rerender`)
+that yield once per solved and per rendered frame to drive the progress bar;
+frames are solved in batches through :mod:`sfw.pipeline`, so a cancel takes
+effect at the next batch boundary.
 """
 
-import importlib.util
 import logging
-import weakref
-from collections.abc import Generator
-from types import SimpleNamespace
+from collections.abc import Callable, Generator
+from dataclasses import dataclass
 from typing import cast
 
 import numpy as np
-from magicgui import magic_factory
+from magicgui.widgets import FunctionGui, Label, PushButton
 from napari.layers import Image
 from napari.types import LayerDataTuple
 
+from sfw import render
+from sfw._backends import ceres_available
+from sfw.pipeline import DEFAULT_LAMBDA_SCALE, iter_reconstruct_stack
+from sfw.psf import GaussianPSF
+from sfw.result import Reconstruction
+from sfw.solver import DEFAULT_MAX_ITER, Backend
+
 logger = logging.getLogger(__name__)
 
-_CERES_AVAILABLE = importlib.util.find_spec("sfw._cpp_sfw_ceres") is not None
+_CERES_AVAILABLE = ceres_available()
+
+RenderProgress = Generator[str | None, None, list[LayerDataTuple]]
 
 
-# Per-widget run state (active worker + cached reconstruction). magic_factory
-# doesn't pass the widget into the wrapped function, so we keep a
-# WeakKeyDictionary keyed by widget plus a weakref to the most recently
-# initialised widget for the body to look up. Multiple concurrent widget
-# instances technically still share the same "most recent" pointer for the
-# body, but each widget's state object is independent and is GC'd with the
-# widget — which is what matters for callbacks captured by the helper buttons
-# (Estimate σ, Preview, Re-render) since those have widget via closure.
-_widget_states: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
-_last_widget_ref: weakref.ref | None = None
+# ── Pure compute (no Qt): solve and render as progress generators ────────────
 
 
-def _new_widget_state(widget):
-    state = SimpleNamespace(active_worker=None, last_cache=None)
-    _widget_states[widget] = state
-    return state
+def _resolve_total_frames(image: Image, n_frames: int | None) -> int:
+    """Validate ``image`` and return how many frames will be processed."""
+    if image.rgb:
+        raise ValueError("RGB layers are not supported; provide a grayscale stack.")
+    ndim = image.data[0].ndim if image.multiscale else image.data.ndim
+    if ndim == 2:
+        return 1
+    if ndim != 3:
+        raise ValueError(f"Expected 2D or 3D grayscale image, got ndim={ndim}")
+    total = int(image.data.shape[0])
+    return total if n_frames is None else min(total, int(n_frames))
 
 
-def _current_widget_state():
-    """Return the WidgetState for the most recently built widget, or None."""
-    if _last_widget_ref is None:
-        return None
-    widget = _last_widget_ref()
-    if widget is None:
-        return None
-    return _widget_states.get(widget)
+def _selected_frames(image: Image, n_frames: int | None) -> np.ndarray:
+    """The frames to solve, as an array.
 
-
-def _widget_init(widget) -> None:
-    """Customize the magicgui form: section headers, helper buttons, state hook.
-
-    Called once when the widget is constructed. Inserts visual section
-    dividers between parameter groups, adds "Estimate σ" and "Preview"
-    helper buttons, and pins the widget instance for the body to flip the
-    call-button label during a run.
+    Slices the layer's own array before ``np.asarray`` (a lazy, e.g. dask,
+    layer would otherwise load every frame), and solves a multiscale layer on
+    its full-resolution level.
     """
-    from magicgui.widgets import Label, PushButton
-    from napari.utils import notifications
+    data = cast("np.ndarray", image.data[0] if image.multiscale else image.data)
+    if data.ndim == 2:
+        return np.asarray(data)[None]
+    if n_frames is not None and n_frames < data.shape[0]:
+        return np.asarray(data[:n_frames])
+    return np.asarray(data)
 
-    from sfw.psf import estimate_psf_sigma
 
-    global _last_widget_ref
-    _last_widget_ref = weakref.ref(widget)
-    state = _new_widget_state(widget)
+def reconstruct(
+    image: Image,
+    sigma_px: float,
+    lambda_scale: float,
+    max_iter: int,
+    n_frames: int | None,
+    q: int,
+    render_sigma_factor: float,
+    backend: str = "cpp",
+    *,
+    on_solved: Callable[[list[Reconstruction]], None] | None = None,
+) -> RenderProgress:
+    """Solve and render ``image``; yields progress, returns layer tuples.
 
-    # Section headers — insert from the bottom up so each index stays valid.
-    widget.insert(widget.index("q"), Label(value="── Render ──"))
-    widget.insert(widget.index("sigma"), Label(value="── Optimization ──"))
-    widget.insert(widget.index("n_frames"), Label(value="── Workflow ──"))
+    ``on_solved`` receives the per-frame results before rendering starts, so
+    the caller can cache them for :func:`rerender`.
+    """
+    _resolve_total_frames(image, n_frames)  # validate up front
+    stack = _selected_frames(image, n_frames)
+    logger.info(
+        "start: stack=%s sigma_px=%s lambda_scale=%s max_iter=%s q=%s backend=%s",
+        stack.shape,
+        sigma_px,
+        lambda_scale,
+        max_iter,
+        q,
+        backend,
+    )
 
-    # "Estimate σ" helper, right under the σ field.
-    estimate_btn = PushButton(text="Estimate σ from image")
+    yield "Running SFW solver"
+    results: list[Reconstruction] = []
+    for batch in iter_reconstruct_stack(
+        stack,
+        GaussianPSF(sigma_px),
+        lambda_scale=lambda_scale,
+        max_iter=max_iter,
+        backend=cast("Backend", backend),
+    ):
+        results.extend(batch.results)
+        for _ in batch.results:
+            yield  # one tick per solved frame
 
-    def _on_estimate() -> None:
-        img = widget.image.value
-        if img is None:
-            notifications.show_warning("Select an image layer first.")
-            return
-        raw = img.data
-        # Slice BEFORE casting — on a multi-thousand-frame TIFF, casting the
-        # whole layer to float64 first would balloon to many GB just to feed
-        # 10 frames into estimate_psf_sigma.
-        if raw.ndim == 2:
-            frames = [np.asarray(raw, dtype=np.float64)]
-        elif raw.ndim == 3:
-            frames = [np.asarray(f, dtype=np.float64) for f in raw[:10]]
-        else:
-            notifications.show_error("Cannot estimate σ from this layer.")
-            return
-        sigma_est_px = estimate_psf_sigma(frames)
-        if sigma_est_px is None:
-            notifications.show_warning(
-                "Could not estimate σ — no clear isolated spots found."
-            )
-            return
-        # estimate_psf_sigma returns pixels; widget field is normalised by the
-        # column-axis size (isotropic pitch convention — see render module).
-        n_spatial = int(raw.shape[-1])
-        sigma_norm = float(sigma_est_px) / n_spatial
-        widget.sigma.value = sigma_norm
-        notifications.show_info(
-            f"Estimated PSF σ ≈ {sigma_est_px:.2f} px ({sigma_norm:.4f} norm.)"
+    capped = sum(not r.converged for r in results)
+    logger.info(
+        "SFW: %d frames, %d spikes total",
+        len(results),
+        sum(r.n_spikes for r in results),
+    )
+    if capped:
+        logger.warning(
+            "%d/%d frames reached the iteration cap and are not converged",
+            capped,
+            len(results),
         )
+    if on_solved is not None:
+        on_solved(results)
 
-    estimate_btn.clicked.connect(_on_estimate)
-    widget.insert(widget.index("sigma") + 1, estimate_btn)
+    return (yield from rerender(image, results, sigma_px, q, render_sigma_factor))
 
-    # "Preview (first frame)" helper near the bottom — runs with n_frames=1
-    # without permanently changing the form.
-    preview_btn = PushButton(text="Preview (first frame)")
 
-    def _on_preview() -> None:
-        if state.active_worker is not None and getattr(
-            state.active_worker, "is_running", False
-        ):
-            notifications.show_warning("A reconstruction is already in progress.")
-            return
-        saved = widget.n_frames.value
-        widget.n_frames.value = 1
-        try:
-            widget()
-        finally:
-            widget.n_frames.value = saved
+def rerender(
+    image: Image,
+    results: list[Reconstruction],
+    sigma_px: float,
+    q: int,
+    render_sigma_factor: float,
+) -> RenderProgress:
+    """Render already-solved ``results``; yields progress, returns layer tuples.
 
-    preview_btn.clicked.connect(_on_preview)
-    widget.append(preview_btn)
+    Splats have width ``sigma_px / render_sigma_factor`` source pixels.
+    """
+    yield "Rendering frames"
+    per_frame = render.splat(
+        results, sigma_px=sigma_px / render_sigma_factor, upsample=q
+    )
+    for _ in results:
+        yield  # one tick per rendered frame
+    return _layers(image, per_frame, render.upsampled_pixel_size(results[0].shape, q))
 
-    # "Re-render" — uses the cached SFW results from the most recent
-    # Reconstruct, re-running only the render path with the current q and
-    # render-sharpness values. Skips background estimation + SFW solver.
-    rerender_btn = PushButton(text="Re-render (latest results)")
 
-    def _on_rerender() -> None:
+def _contrast_max(arr: np.ndarray) -> float | None:
+    """A display maximum that lands on splat peaks, not the empty background."""
+    limit = float(arr.max())
+    if limit <= 1e-12:
+        return None
+    # Splats leave true zeros between atoms; ignore near-zero values so the
+    # 99.5th percentile is taken over the splats themselves.
+    nz = arr[arr > 1e-5 * limit]
+    return float(np.percentile(nz, 99.5)) if nz.size else limit
+
+
+def _layers(
+    image: Image, per_frame: np.ndarray, pixel_size: tuple[float, float]
+) -> list[LayerDataTuple]:
+    """Layer tuples placing the renders over ``image`` in world coordinates."""
+    scale = np.asarray(image.scale, dtype=float)
+    translate = np.asarray(image.translate, dtype=float)
+    sy, sx = float(scale[-2]) * pixel_size[0], float(scale[-1]) * pixel_size[1]
+    ty, tx = float(translate[-2]), float(translate[-1])
+    if image.ndim == 3:
+        st, tt = float(scale[0]), float(translate[0])
+    else:
+        st, tt = 1.0, 0.0
+
+    def attrs(name: str, data: np.ndarray, **extra) -> dict:
+        out = {"name": name, "colormap": "hot", "blending": "additive", **extra}
+        vmax = _contrast_max(data)
+        if vmax is not None:
+            out["contrast_limits"] = (0.0, vmax)
+        return out
+
+    src = image.name or "SFW"
+    total = per_frame.sum(axis=0)
+    # LayerDataTuple is a NewType over tuple.
+    frames_layer = LayerDataTuple(
+        (
+            per_frame,
+            attrs(
+                f"SFW per-frame — {src}",
+                per_frame,
+                scale=(st, sy, sx),
+                translate=(tt, ty, tx),
+            ),
+            "image",
+        )
+    )
+    sum_layer = LayerDataTuple(
+        (
+            total,
+            attrs(
+                f"SFW sum — {src}",
+                total,
+                scale=(sy, sx),
+                translate=(ty, tx),
+                visible=False,
+            ),
+            "image",
+        )
+    )
+    return [frames_layer, sum_layer]
+
+
+# ── The widget ───────────────────────────────────────────────────────────────
+
+_PARAM_OPTIONS = {
+    "n_frames": {
+        "min": 1,
+        "label": "Limit frames",
+        "tooltip": "Run on the first N frames only. Leave unset for the full stack.",
+    },
+    "sigma_px": {
+        "min": 0.1,
+        "max": 50.0,
+        "step": 0.05,
+        "label": "PSF σ (px)",
+        "tooltip": (
+            "Gaussian PSF standard deviation in source pixels. Click "
+            "'Estimate σ from image' to fit it from the data."
+        ),
+    },
+    "lambda_scale": {
+        "min": 1e-2,
+        "max": 100.0,
+        "step": 0.1,
+        "label": "Sparsity (× noise σ)",
+        "tooltip": (
+            "Regularisation as a multiple of each frame's noise level. Higher = "
+            "fewer false detections, lower = more dim molecules. Typical: 2 – 5."
+        ),
+    },
+    "max_iter": {
+        "min": 1,
+        "max": 4096,
+        "label": "Max iterations / frame",
+        "tooltip": (
+            "Cap on SFW iterations, and so on molecules, per frame. Frames "
+            "reaching it are reported as not converged."
+        ),
+    },
+    "q": {
+        "min": 1,
+        "max": 32,
+        "label": "Super-res factor q",
+        "tooltip": "Render on a grid q times finer along each axis.",
+    },
+    "render_sigma_factor": {
+        "min": 1.0,
+        "max": 32.0,
+        "step": 0.5,
+        "label": "Render sharpness",
+        "tooltip": (
+            "Render σ = PSF σ ÷ this. 1 = render at PSF size; 4–8 = STORM-style "
+            "point cloud (sharper)."
+        ),
+    },
+    "backend": {
+        "choices": ["cpp", "ceres"],
+        "label": "Backend",
+        "tooltip": (
+            "Optimisation backend. 'cpp' (cppoptlib) is the default fast path; "
+            "'ceres' needs the Ceres solver at build time."
+        ),
+    },
+}
+
+
+@dataclass
+class _SolvedCache:
+    """Results of the latest Reconstruct, for Re-render."""
+
+    image: Image
+    results: list[Reconstruction]
+    sigma_px: float
+
+
+class ReconstructWidget(FunctionGui):
+    """Form + Reconstruct / Preview / Re-render buttons; owns its run state."""
+
+    def __init__(self) -> None:
+        super().__init__(
+            self._reconstruct,
+            call_button="Reconstruct",
+            param_options=_PARAM_OPTIONS,
+        )
+        self._worker = None
+        self._cache: _SolvedCache | None = None
+
+        # Section headers — inserted bottom-up so each index stays valid.
+        self.insert(self.index("q"), Label(value="── Render ──"))
+        self.insert(self.index("sigma_px"), Label(value="── Optimization ──"))
+        self.insert(self.index("n_frames"), Label(value="── Workflow ──"))
+
+        estimate = PushButton(text="Estimate σ from image")
+        estimate.clicked.connect(self._estimate_sigma)
+        self.insert(self.index("sigma_px") + 1, estimate)
+
+        preview = PushButton(text="Preview (first frame)")
+        preview.clicked.connect(self._preview)
+        self.append(preview)
+
+        rerender_btn = PushButton(text="Re-render (latest results)")
+        rerender_btn.clicked.connect(self._rerender)
+        self.append(rerender_btn)
+
+        if not _CERES_AVAILABLE:
+            _disable_choice(self["backend"], "ceres", "ceres (not installed)")
+
+    # ── run plumbing ─────────────────────────────────────────────────────────
+
+    @property
+    def busy(self) -> bool:
+        return self._worker is not None and getattr(self._worker, "is_running", False)
+
+    def _start(
+        self,
+        job: Callable[[], RenderProgress],
+        *,
+        total: int,
+        desc: str,
+        done_message: str,
+        cancellable: bool = False,
+    ) -> None:
+        """Run ``job`` in a thread worker and add the layers it returns."""
         from napari.qt.threading import thread_worker
+        from napari.utils import notifications
         from napari.viewer import current_viewer
 
-        if state.last_cache is None:
-            notifications.show_warning(
-                "No cached reconstruction yet — click Reconstruct first."
-            )
-            return
-        if state.active_worker is not None and getattr(
-            state.active_worker, "is_running", False
-        ):
-            notifications.show_warning("A reconstruction is already in progress.")
-            return
-
         viewer = current_viewer()
-        cached_image = state.last_cache["image"]
-        cached_results = state.last_cache["results"]
-        cached_sigma = state.last_cache["sigma"]
-        cached_ny = state.last_cache["n_ech_y"]
-        cached_nx = state.last_cache["n_ech_x"]
-        cached_backend = state.last_cache.get("backend", "cpp")
-        q_val = int(widget.q.value)
-        rsf_val = float(widget.render_sigma_factor.value)
-        total_ticks = len(cached_results) + 1  # +1 for the phase marker
 
-        @thread_worker(progress={"total": total_ticks, "desc": "Re-rendering"})
-        def _run() -> Generator[str | None, None, list[LayerDataTuple]]:
-            return (
-                yield from rerender(
-                    cached_image,
-                    cached_results,
-                    cached_sigma,
-                    cached_ny,
-                    cached_nx,
-                    q_val,
-                    rsf_val,
-                    backend=cached_backend,
-                )
-            )
-
-        def _on_returned(layers: list[LayerDataTuple]) -> None:
-            if viewer is None or not layers:
-                notifications.show_warning("Re-render produced no layers.")
+        def on_returned(layers: list[LayerDataTuple]) -> None:
+            if viewer is None:
+                notifications.show_warning("Viewer closed; result discarded.")
                 return
-            # Replace any existing super-res layers tied to this source by
-            # name so the new render shows up in the same slot.
+            # Re-running on the same source replaces its layers.
             for data, attrs, _ in layers:
-                name = attrs["name"]
-                if name in viewer.layers:
-                    viewer.layers.remove(name)
+                if attrs["name"] in viewer.layers:
+                    viewer.layers.remove(attrs["name"])
                 viewer.add_image(data, **attrs)
-            notifications.show_info("Re-render done.")
+            notifications.show_info(done_message)
 
-        def _on_errored(exc: BaseException) -> None:
-            logger.exception("Re-render failed", exc_info=exc)
-            notifications.show_error(f"Re-render failed: {exc}")
+        def on_errored(exc: BaseException) -> None:
+            logger.exception("%s failed", desc, exc_info=exc)
+            notifications.show_error(f"{desc} failed: {exc}")
 
-        def _on_yielded(val: object) -> None:
+        def on_yielded(val: object) -> None:
+            # Phase markers are strings; mirror them to the status bar.
             if isinstance(val, str) and viewer is not None:
-                viewer.status = f"SFW re-render: {val}"
+                viewer.status = f"{desc}: {val}"
 
-        worker = _run()
-        state.active_worker = worker
+        def run() -> RenderProgress:
+            # thread_worker only yields progress for a generator function.
+            return (yield from job())
 
-        def _clear_active() -> None:
-            if state.active_worker is worker:
-                state.active_worker = None
+        worker = thread_worker(run, progress={"total": total, "desc": desc})()
+        self._worker = worker
+        if cancellable:
+            self._set_call_label("Cancel")  # a re-click cancels
 
-        worker.returned.connect(_on_returned)
-        worker.errored.connect(_on_errored)
-        worker.yielded.connect(_on_yielded)
-        worker.finished.connect(_clear_active)
+        def on_finished() -> None:
+            if self._worker is worker:
+                self._worker = None
+            self._set_call_label("Reconstruct")
+
+        worker.returned.connect(on_returned)
+        worker.errored.connect(on_errored)
+        worker.yielded.connect(on_yielded)
+        worker.finished.connect(on_finished)
         worker.start()
 
-    rerender_btn.clicked.connect(_on_rerender)
-    widget.append(rerender_btn)
+    def _set_call_label(self, text: str) -> None:
+        if self.call_button is not None:
+            self.call_button.text = text
 
-    if not _CERES_AVAILABLE:
-        _disable_choice(widget.backend, "ceres", "ceres (not installed)")
+    # ── actions ──────────────────────────────────────────────────────────────
+
+    def _reconstruct(
+        self,
+        image: Image,
+        n_frames: int | None = 20,
+        sigma_px: float = 1.5,
+        lambda_scale: float = DEFAULT_LAMBDA_SCALE,
+        max_iter: int = DEFAULT_MAX_ITER,
+        q: int = 4,
+        render_sigma_factor: float = 7.0,
+        backend: str = "cpp",
+    ) -> None:
+        """Reconstruct the selected layer, or cancel the run in progress."""
+        from napari.utils import notifications
+
+        worker = self._worker
+        if worker is not None and self.busy:
+            worker.quit()
+            notifications.show_info("Cancelling SFW reconstruction.")
+            return
+        if image is None:
+            notifications.show_error("Select an image layer first.")
+            return
+        try:
+            total = _resolve_total_frames(image, n_frames)
+        except ValueError as exc:
+            notifications.show_error(f"SFW reconstruction: {exc}")
+            return
+        if backend == "ceres" and not _CERES_AVAILABLE:
+            notifications.show_warning(
+                "Ceres backend not installed; falling back to cpp. Install the "
+                "Ceres Solver (e.g. `brew install ceres-solver` or `apt install "
+                "libceres-dev`) and reinstall og-smlm to enable it."
+            )
+            backend = "cpp"
+
+        def remember(results: list[Reconstruction]) -> None:
+            self._cache = _SolvedCache(image, results, sigma_px)
+
+        self._start(
+            lambda: reconstruct(
+                image,
+                sigma_px,
+                lambda_scale,
+                max_iter,
+                n_frames,
+                q,
+                render_sigma_factor,
+                backend,
+                on_solved=remember,
+            ),
+            total=2 * total + 2,  # two phase markers + solve and render ticks
+            desc="SFW reconstruction",
+            done_message="SFW: per-frame layer added; sum layer added (hidden).",
+            cancellable=True,
+        )
+
+    def _rerender(self) -> None:
+        from napari.utils import notifications
+
+        if self._cache is None:
+            notifications.show_warning(
+                "No reconstruction yet. Click Reconstruct first."
+            )
+            return
+        if self.busy:
+            notifications.show_warning("A reconstruction is already in progress.")
+            return
+        cache = self._cache
+        q = int(self["q"].value)
+        factor = float(self["render_sigma_factor"].value)
+        self._start(
+            lambda: rerender(cache.image, cache.results, cache.sigma_px, q, factor),
+            total=len(cache.results) + 1,
+            desc="SFW re-render",
+            done_message="Re-render done.",
+        )
+
+    def _preview(self) -> None:
+        from napari.utils import notifications
+
+        if self.busy:
+            notifications.show_warning("A reconstruction is already in progress.")
+            return
+        n_frames = self["n_frames"]
+        saved = n_frames.value
+        n_frames.value = 1
+        try:
+            self()
+        finally:
+            n_frames.value = saved
+
+    def _estimate_sigma(self) -> None:
+        from napari.utils import notifications
+
+        from sfw.psf import estimate_psf_sigma
+
+        image = self["image"].value
+        if image is None:
+            notifications.show_warning("Select an image layer first.")
+            return
+        try:
+            frames = _selected_frames(image, 10).astype(np.float64)
+        except ValueError as exc:
+            notifications.show_error(f"Cannot estimate σ: {exc}")
+            return
+        sigma_px = estimate_psf_sigma(frames)
+        if sigma_px is None:
+            notifications.show_warning("Could not estimate σ: no isolated spots found.")
+            return
+        self["sigma_px"].value = sigma_px
+        notifications.show_info(f"Estimated PSF σ ≈ {sigma_px:.2f} px")
 
 
 def _disable_choice(combo_widget, value: str, label: str) -> None:
-    """Gray out a single item in a magicgui ComboBox so it cannot be picked.
+    """Grey out one item of a magicgui ComboBox so it cannot be picked.
 
-    magicgui exposes a Qt ``QComboBox`` as the native backing widget; flipping
-    the underlying ``QStandardItem.setEnabled(False)`` is what Qt uses to
-    render the row as greyed-out and skip it on selection. We retain ``value``
-    as the item's data role so callers can still match by data even though the
-    visible text is the appended "(not installed)" label.
+    Relabels the Qt ``QComboBox`` row and disables its ``QStandardItem``; the
+    item keeps ``value`` as its data so callers can still match it.
     """
     combo = combo_widget.native
     idx = combo.findData(value)
@@ -249,426 +514,5 @@ def _disable_choice(combo_widget, value: str, label: str) -> None:
         item.setEnabled(False)
 
 
-@magic_factory(
-    widget_init=_widget_init,
-    call_button="Reconstruct",
-    n_frames={
-        "min": 1,
-        "label": "Limit frames",
-        "tooltip": (
-            "Run on the first N frames only. Leave unset to use the full stack."
-        ),
-    },
-    sigma={
-        "min": 1e-4,
-        "max": 1.0,
-        "step": 1e-4,
-        "label": "PSF σ (normalised)",
-        "tooltip": (
-            "Gaussian PSF standard deviation in normalised [0, 1]² coordinates. "
-            "Click 'Estimate σ from image' to fit it from the data."
-        ),
-    },
-    lambda_scale={
-        "min": 1e-8,
-        "max": 1.0,
-        "step": 1e-5,
-        "label": "Sparsity (× noise σ)",
-        "tooltip": (
-            "Regularisation as a multiple of the estimated per-frame noise σ. "
-            "Higher = fewer detected spikes. Typical: 1e-4 – 1e-3."
-        ),
-    },
-    max_spikes={
-        "min": 1,
-        "max": 4096,
-        "label": "Max spikes / frame",
-        "tooltip": (
-            "Hard cap on detected spikes per frame; iteration stops when reached."
-        ),
-    },
-    q={
-        "min": 1,
-        "max": 32,
-        "label": "Super-res factor q",
-        "tooltip": "Render the reconstruction on an (N·q × N·q) grid.",
-    },
-    render_sigma_factor={
-        "min": 1.0,
-        "max": 32.0,
-        "step": 0.5,
-        "label": "Render sharpness",
-        "tooltip": (
-            "Render σ = PSF σ ÷ this. 1 = render at PSF size; 4–8 = STORM-style "
-            "point cloud (sharper)."
-        ),
-    },
-    backend={
-        "choices": ["cpp", "ceres"],
-        "label": "Backend",
-        "tooltip": (
-            "Optimisation backend. 'cpp' (cppoptlib) is the default fast path; "
-            "'ceres' uses the Ceres solver — install the ceres extra if not "
-            "available."
-        ),
-    },
-)
-def reconstruct_widget(
-    image: Image,
-    n_frames: int | None = 20,
-    sigma: float = 0.0233,
-    lambda_scale: float = 1e-4,
-    max_spikes: int = 160,
-    q: int = 4,
-    render_sigma_factor: float = 7.0,
-    backend: str = "cpp",
-) -> None:
-    """Schedule SFW reconstruction in a worker thread.
-
-    The reconstruction runs off the GUI thread so the viewer stays
-    responsive. When the worker returns, two Image layers are added to
-    the current viewer.
-    """
-    from napari.qt.threading import thread_worker
-    from napari.utils import notifications
-    from napari.viewer import current_viewer
-
-    state = _current_widget_state()
-    if state is None:
-        notifications.show_error("Widget state unavailable; rebuild the widget.")
-        return
-    widget = _last_widget_ref() if _last_widget_ref is not None else None
-
-    # If a worker is in flight, this click means "Cancel". Stop and return —
-    # the user can click again once the form is back in idle state.
-    if state.active_worker is not None and getattr(
-        state.active_worker, "is_running", False
-    ):
-        state.active_worker.quit()
-        notifications.show_info("Cancelling SFW reconstruction.")
-        return
-
-    if image is None:
-        notifications.show_error("Select an image layer first.")
-        return
-
-    viewer = current_viewer()
-
-    try:
-        total_frames = _resolve_total_frames(image, n_frames)
-    except ValueError as exc:
-        notifications.show_error(f"SFW reconstruction: {exc}")
-        return
-
-    chosen_backend = backend
-    if chosen_backend == "ceres" and not _CERES_AVAILABLE:
-        notifications.show_warning(
-            "Ceres backend not installed; falling back to cpp. "
-            "Install the system Ceres Solver (e.g. `brew install ceres-solver` "
-            "or `apt install libceres-dev`) and reinstall og-smlm to enable it."
-        )
-        chosen_backend = "cpp"
-
-    # Progress total: 2N + 3 = three phase markers + N bg ticks + N render ticks.
-    total_ticks = 2 * total_frames + 3
-
-    @thread_worker(progress={"total": total_ticks, "desc": "SFW reconstruction"})
-    def _run() -> Generator[str | None, None, list[LayerDataTuple]]:
-        return (
-            yield from reconstruct(
-                image,
-                sigma,
-                lambda_scale,
-                max_spikes,
-                n_frames,
-                q,
-                render_sigma_factor,
-                backend=chosen_backend,
-                state=state,
-            )
-        )
-
-    def _on_returned(layers: list[LayerDataTuple]) -> None:
-        if viewer is None:
-            notifications.show_warning(
-                "Viewer closed during reconstruction; result discarded."
-            )
-            return
-        if not layers:
-            notifications.show_warning("SFW reconstruction returned no layers.")
-            return
-        # Re-running on the same source should replace, not stack — match the
-        # Re-render path's remove-then-add semantics.
-        for data, attrs, _layer_type in layers:
-            name = attrs["name"]
-            if name in viewer.layers:
-                viewer.layers.remove(name)
-            viewer.add_image(data, **attrs)
-        notifications.show_info(
-            "SFW: per-frame layer added; sum projection added (hidden — "
-            "toggle in the layer list)."
-        )
-
-    def _on_errored(exc: BaseException) -> None:
-        logger.exception("SFW reconstruction failed", exc_info=exc)
-        notifications.show_error(f"SFW reconstruction failed: {exc}")
-
-    def _on_yielded(val: object) -> None:
-        # Phase markers come through as strings; mirror them to the napari
-        # status bar so the user sees what's happening even if the progress
-        # bar is offscreen.
-        if isinstance(val, str) and viewer is not None:
-            viewer.status = f"SFW: {val}"
-
-    worker = _run()
-    state.active_worker = worker
-
-    # Flip the call-button label to advertise that a re-click cancels.
-    if widget is not None:
-        widget.call_button.text = "Cancel"
-
-    def _clear_active() -> None:
-        if state.active_worker is worker:
-            state.active_worker = None
-        if widget is not None:
-            widget.call_button.text = "Reconstruct"
-
-    worker.returned.connect(_on_returned)
-    worker.errored.connect(_on_errored)
-    worker.yielded.connect(_on_yielded)
-    worker.finished.connect(_clear_active)
-    worker.start()
-
-
-def _resolve_total_frames(image: Image, n_frames: int | None) -> int:
-    """Validate the input image and return the number of frames that will be processed.
-
-    Used by both the widget (to size the progress bar) and ``reconstruct``
-    (which re-applies the same slicing on the stack).
-    """
-    if image.rgb:
-        raise ValueError("RGB layers are not supported; provide a grayscale stack.")
-    data = image.data
-    if data.ndim == 2:
-        total = 1
-    elif data.ndim == 3:
-        total = int(data.shape[0])
-    else:
-        raise ValueError(f"Expected 2D or 3D grayscale image, got ndim={data.ndim}")
-    if n_frames is not None and n_frames < total:
-        total = int(n_frames)
-    return total
-
-
-def reconstruct(
-    image: Image,
-    sigma: float,
-    lambda_scale: float,
-    max_spikes: int,
-    n_frames: int | None,
-    q: int,
-    render_sigma_factor: float,
-    backend: str = "cpp",
-    *,
-    state: SimpleNamespace | None = None,
-) -> Generator[str | None, None, list[LayerDataTuple]]:
-    """Pure-compute generator. Yields once per rendered frame; returns layer tuples.
-
-    If ``state`` is provided, the SFW results are stashed on
-    ``state.last_cache`` so the widget's Re-render button can skip the
-    background-estimation and SFW phases. Tests can construct a bare
-    ``SimpleNamespace(last_cache=None)`` to capture the cache without
-    instantiating a widget.
-    """
-    from sfw.background import estimate_background
-
-    _resolve_total_frames(image, n_frames)  # validate up front
-
-    # Slice BEFORE the float32 cast: a 30k-frame uint16 TIFF would otherwise
-    # be fully promoted to float32 in memory just to take the first N frames.
-    view = np.asarray(image.data)
-    if view.ndim == 2:
-        sliced = view[None]
-    elif n_frames is not None and n_frames < view.shape[0]:
-        sliced = view[:n_frames]
-    else:
-        sliced = view
-    stack = sliced.astype(np.float32, copy=False)
-    stack = stack / max(stack.max(), 1e-12)
-
-    logger.info(
-        "start: stack=%s sigma=%s lambda_scale=%s max_spikes=%s q=%s backend=%s",
-        stack.shape,
-        sigma,
-        lambda_scale,
-        max_spikes,
-        q,
-        backend,
-    )
-
-    yield "Estimating background"
-    reguls = np.empty(len(stack), dtype=np.float64)
-    for i, frame in enumerate(stack):
-        bg = estimate_background(frame)
-        reguls[i] = lambda_scale * float(bg.noise_std)
-        yield  # one tick per frame
-    logger.info(
-        "reguls: min=%.3e max=%.3e mean=%.3e",
-        reguls.min(),
-        reguls.max(),
-        reguls.mean(),
-    )
-
-    if backend == "ceres":
-        from sfw import _cpp_sfw_ceres as ext
-    else:
-        from sfw import _cpp_sfw as ext
-
-    Ny = stack.shape[1]
-    Nx = stack.shape[2]
-    yield "Running SFW solver"
-    results = ext.run_sfw_batch(
-        stack.astype(np.float64),
-        reguls,
-        max_spikes,
-        0.0,
-        1.0,
-        sigma,
-        n_threads=0,
-    )
-    total = sum(int(np.asarray(r.a).size) for r in results)
-    logger.info("SFW: %d frames, %d spikes total", len(results), total)
-
-    # Cache for the Re-render button: the user can change q / render_sigma_factor
-    # and re-issue just the render path, skipping background+SFW.
-    if state is not None:
-        state.last_cache = {
-            "image": image,
-            "results": results,
-            "sigma": sigma,
-            "n_ech_y": Ny,
-            "n_ech_x": Nx,
-            "backend": backend,
-        }
-
-    yield "Rendering frames"
-    layers = yield from _render_to_layers(
-        image, results, sigma, Ny, Nx, q, render_sigma_factor, backend=backend
-    )
-    return layers
-
-
-def _render_to_layers(
-    image: Image,
-    results,
-    sigma: float,
-    Ny: int,
-    Nx: int,
-    q: int,
-    render_sigma_factor: float,
-    *,
-    backend: str = "cpp",
-) -> Generator[None, None, list[LayerDataTuple]]:
-    """Render-only path: per-frame Gaussian render + layer-tuple build.
-
-    Yields one None per rendered frame so the napari progress bar advances.
-    Returns the per-frame and sum layer tuples ready for ``viewer.add_image``.
-    """
-    # render_splat_batch is exposed by both extensions over their own
-    # (module_local) SFWResult, so dispatch to whichever module produced the
-    # results — passing them to the wrong one would TypeError.
-    if backend == "ceres":
-        from sfw import _cpp_sfw_ceres as render_ext
-    else:
-        from sfw import _cpp_sfw as render_ext
-
-    N_out_y = Ny * q
-    N_out_x = Nx * q
-    render_sigma = sigma / render_sigma_factor
-
-    # Single batched C++ call: localised Gaussian splatting, parallelised
-    # across frames via std::jthread. Replaces the per-frame scatter+FFT path
-    # — cost is O(F · N_atoms · (6σ_px)²) and independent of q.
-    super_stack = render_ext.render_splat_batch(
-        list(results), N_out_y, N_out_x, 0.0, 1.0, render_sigma, 0, 4.0
-    )
-    for _ in range(len(results)):
-        yield  # preserve the contract of one progress tick per frame
-
-    super_sum = super_stack.sum(axis=0)
-
-    src_data = image.data
-    src_scale = np.asarray(image.scale, dtype=float)
-    src_translate = np.asarray(image.translate, dtype=float)
-    sy, sx = float(src_scale[-2]), float(src_scale[-1])
-    ty, tx = float(src_translate[-2]), float(src_translate[-1])
-    if src_data.ndim == 3:
-        st, tt = float(src_scale[0]), float(src_translate[0])
-    else:
-        st, tt = 1.0, 0.0
-
-    def _vmax(arr: np.ndarray) -> float | None:
-        limit = float(arr.max())
-        if limit <= 1e-12:
-            return None
-        # Splat output has true zeros outside the per-atom window, but background
-        # frames (no atoms in the slice) leave whole rows of zeros. Filter low
-        # values relative to the maximum so the 99.5th percentile lands on a
-        # real splat peak rather than the surrounding zero plateau.
-        nz = arr[arr > 1e-5 * limit]
-        return float(np.percentile(nz, 99.5)) if nz.size else limit
-
-    def _layer_attrs(name: str, vmax: float | None, **extra) -> dict:
-        attrs = {
-            "name": name,
-            "colormap": "hot",
-            "blending": "additive",
-            **extra,
-        }
-        if vmax is not None:
-            attrs["contrast_limits"] = (0.0, vmax)
-        return attrs
-
-    src_name = image.name or "SFW"
-    per_frame_layer = (
-        super_stack,
-        _layer_attrs(
-            f"SFW per-frame — {src_name}",
-            _vmax(super_stack),
-            scale=(st, sy / q, sx / q),
-            translate=(tt, ty, tx),
-        ),
-        "image",
-    )
-    accumulated_layer = (
-        super_sum,
-        _layer_attrs(
-            f"SFW sum — {src_name}",
-            _vmax(super_sum),
-            scale=(sy / q, sx / q),
-            translate=(ty, tx),
-            visible=False,
-        ),
-        "image",
-    )
-    return cast("list[LayerDataTuple]", [per_frame_layer, accumulated_layer])
-
-
-def rerender(
-    image: Image,
-    results,
-    sigma: float,
-    Ny: int,
-    Nx: int,
-    q: int,
-    render_sigma_factor: float,
-    *,
-    backend: str = "cpp",
-) -> Generator[str | None, None, list[LayerDataTuple]]:
-    """Render-only generator: re-uses cached SFW results, skips bg + SFW solve."""
-    yield "Rendering frames"
-    return (
-        yield from _render_to_layers(
-            image, results, sigma, Ny, Nx, q, render_sigma_factor, backend=backend
-        )
-    )
+# The napari manifest's widget contribution.
+reconstruct_widget = ReconstructWidget

@@ -1,7 +1,7 @@
 name: CI
 
 # Quality gate for every push to main and every PR. Runs the lint/format/type
-# checks on a single fast runner, the full pytest suite across {Linux, macOS} ×
+# checks on a single fast runner, the full pytest suite across Linux ×
 # {Python 3.12, 3.13}, and a final sdist build-and-install smoke check.
 #
 # Release builds (wheels + PyPI publish) live in wheels.yml and only fire on
@@ -11,7 +11,12 @@ on:
   push:
     branches: [main]
   pull_request:
+    paths-ignore: ["**.md", "LICENSE*", ".gitignore"]
   workflow_dispatch:
+
+# Billing guard: private-repo minutes are paid, and macOS runners bill at 10x.
+permissions:
+  contents: read
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -20,6 +25,7 @@ concurrency:
 jobs:
   lint:
     name: Lint (ruff + ty + clang-format)
+    timeout-minutes: 15
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
@@ -47,14 +53,12 @@ jobs:
       - name: ty check
         run: uv run ty check
 
-      - name: Install clang-format
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends clang-format
-
       - name: clang-format --dry-run --Werror
         run: make format-cpp-check
 
   tidy:
     name: clang-tidy (report only)
+    timeout-minutes: 20
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
@@ -83,11 +87,12 @@ jobs:
 
   test:
     name: Test (${{ matrix.os }} · py${{ matrix.python-version }})
+    timeout-minutes: 30
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-14]
+        os: [ubuntu-latest]
         python-version: ["3.12", "3.13"]
     env:
       # Needed on macOS where Ceres pulls in a second libomp (via
@@ -110,10 +115,6 @@ jobs:
         if: runner.os == 'Linux'
         uses: tlambert03/setup-qt-libs@v1
 
-      - name: System deps (macOS)
-        if: runner.os == 'macOS'
-        run: brew install eigen ceres-solver fftw
-
       - uses: astral-sh/setup-uv@v8.2.0
         with:
           enable-cache: true
@@ -130,15 +131,42 @@ jobs:
           uv run python -c "import sfw, sfw._cpp_sfw; print('cppoptlib:', sfw._cpp_sfw.fft_backend)"
           uv run python -c "import sfw._cpp_sfw_ceres; print('ceres:    ', sfw._cpp_sfw_ceres.fft_backend)"
 
-      # napari/pytest-qt tests need a Qt platform; on Linux that's xvfb. macOS
-      # ships a real WindowServer so no wrapper is needed.
-      - name: pytest (Linux, via xvfb)
-        if: runner.os == 'Linux'
+      # napari/pytest-qt tests need a Qt platform; xvfb provides one.
+      # macOS is deliberately not run in CI (10x billing); test it locally.
+      - name: pytest (via xvfb)
         run: xvfb-run -a uv run pytest tests/ -q
 
-      - name: pytest (macOS)
-        if: runner.os == 'macOS'
-        run: uv run pytest tests/ -q
+
+  test-kissfft:
+    # FFTW is optional, so also run the suite on the Eigen/kissfft fallback that
+    # a source install without FFTW gets. Every other job has FFTW installed.
+    name: Test (kissfft fallback)
+    timeout-minutes: 30
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: System deps
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libeigen3-dev
+
+      - uses: astral-sh/setup-uv@v8.2.0
+        with:
+          enable-cache: true
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+
+      - name: Build without FFTW
+        run: uv sync --extra astro -C cmake.define.SFW_WITH_FFTW=OFF
+
+      - name: Check the fallback is the one being tested
+        run: uv run --no-sync python -c "from sfw import _cpp_sfw as e; assert e.fft_backend == 'kissfft', e.fft_backend"
+
+      - name: pytest
+        run: uv run --no-sync --with pytest --with pydantic pytest tests/ -q -p no:napari -m "not gui and not slow"
 
   build-sdist:
     # Catches packaging bugs (missing files in sdist, broken scikit-build config)
@@ -146,6 +174,7 @@ jobs:
     # the from-source Ceres backend is compiled and imported too — that path is
     # what Linux users hit (the manylinux wheels ship cppoptlib only).
     name: Build + install sdist
+    timeout-minutes: 20
     runs-on: ubuntu-latest
     env:
       # Ceres pulls in a second libomp via libopenblas/libcholmod; allow it to
@@ -179,4 +208,4 @@ jobs:
         with:
           name: sdist
           path: dist/og_smlm-*.tar.gz
-          retention-days: 14
+          retention-days: 3

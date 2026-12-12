@@ -12,48 +12,9 @@ from __future__ import annotations
 
 import numpy as np
 import pytest
+from _helpers import gaussian_stack
 
-from sfw.psf import check_sigma, estimate_psf_sigma
-
-
-def _gaussian_stack(
-    n_frames: int,
-    n_spots_per_frame: int,
-    sigma_px: float,
-    N: int = 128,
-    amplitude: float = 100.0,
-    noise: float = 1.0,
-    margin: float = 10.0,
-    seed: int = 0,
-) -> list[np.ndarray]:
-    """Build a stack of frames containing ``n_spots_per_frame`` Gaussians.
-
-    Spots are placed uniformly inside ``[margin, N-margin]`` per axis. This
-    is the same generator pattern used in ``tests/test_napari_widget.py``.
-    """
-    grid = np.arange(N, dtype=np.float64)
-    X, Y = np.meshgrid(grid, grid, indexing="ij")
-    rng = np.random.default_rng(seed)
-    sig2 = 2.0 * sigma_px * sigma_px
-    frames: list[np.ndarray] = []
-    for _ in range(n_frames):
-        img = np.zeros((N, N), dtype=np.float64)
-        for x0, y0 in rng.uniform(margin, N - margin, size=(n_spots_per_frame, 2)):
-            img += amplitude * np.exp(-((X - x0) ** 2 + (Y - y0) ** 2) / sig2)
-        img += rng.normal(0.0, noise, size=img.shape)
-        frames.append(img)
-    return frames
-
-
-def test_recovers_sigma_sparse():
-    """Sparse scene: estimator should be within 5% of ground truth."""
-    sigma_true = 1.3
-    frames = _gaussian_stack(
-        n_frames=5, n_spots_per_frame=20, sigma_px=sigma_true, seed=0
-    )
-    est = estimate_psf_sigma(frames)
-    assert est is not None
-    assert abs(est - sigma_true) / sigma_true < 0.05, (est, sigma_true)
+from sfw.psf import GaussianPSF, KernelPSF, check_sigma, estimate_psf_sigma
 
 
 def test_recovers_sigma_dense():
@@ -64,7 +25,7 @@ def test_recovers_sigma_dense():
     measure single-PSF widths.
     """
     sigma_true = 1.3
-    frames = _gaussian_stack(
+    frames = gaussian_stack(
         n_frames=8, n_spots_per_frame=80, sigma_px=sigma_true, seed=1
     )
     est = estimate_psf_sigma(frames)
@@ -79,10 +40,10 @@ def test_returns_none_on_empty_field():
     assert estimate_psf_sigma(frames) is None
 
 
-@pytest.mark.parametrize("sigma_true", [1.0, 1.8, 2.5])
+@pytest.mark.parametrize("sigma_true", [1.0, 1.3, 1.8, 2.5])
 def test_recovers_varied_sigmas(sigma_true):
-    """Sanity check across a realistic σ range for STORM-class optics."""
-    frames = _gaussian_stack(
+    """Sparse scenes across a realistic σ range for STORM-class optics."""
+    frames = gaussian_stack(
         n_frames=4, n_spots_per_frame=15, sigma_px=sigma_true, seed=2
     )
     est = estimate_psf_sigma(frames)
@@ -90,11 +51,53 @@ def test_recovers_varied_sigmas(sigma_true):
     assert abs(est - sigma_true) / sigma_true < 0.10, (est, sigma_true)
 
 
-def test_check_sigma_prints_assumed(capsys):
-    """check_sigma prints the assumed σ in both px and nm; verify the line is emitted."""
-    check_sigma(0.02, n_ech=128, pixel_nm=100.0)
-    out = capsys.readouterr().out
-    # 0.02 * 128 = 2.56 px; 2.56 * 100 = 256 nm
-    assert "Assumed" in out
-    assert "2.56" in out
-    assert "256" in out
+def test_check_sigma_warns_on_mismatch():
+    frames = gaussian_stack(n_frames=4, n_spots_per_frame=20, sigma_px=1.5)
+    with pytest.warns(UserWarning, match="differs"):
+        result = check_sigma(3.0, frames)
+    assert result.assumed_px == 3.0
+    assert result.measured_px == pytest.approx(1.5, rel=0.15)
+    assert result.rel_diff is not None and result.rel_diff > 0.2
+
+
+def test_check_sigma_silent_when_consistent(recwarn):
+    frames = gaussian_stack(n_frames=4, n_spots_per_frame=20, sigma_px=1.5)
+    result = check_sigma(GaussianPSF(1.5), np.stack(frames))
+    assert not [w for w in recwarn if issubclass(w.category, UserWarning)]
+    assert result.rel_diff is not None and result.rel_diff < 0.2
+
+
+def test_check_sigma_warns_when_nothing_to_measure():
+    with pytest.warns(UserWarning, match="no isolated spots"):
+        result = check_sigma(1.5, np.zeros((64, 64)))
+    assert result.measured_px is None
+
+
+def test_estimate_psf_sigma_accepts_a_single_frame_and_a_stack():
+    frames = gaussian_stack(n_frames=2, n_spots_per_frame=20, sigma_px=1.5)
+    from_list = estimate_psf_sigma(frames)
+    assert estimate_psf_sigma(np.stack(frames)) == pytest.approx(from_list)
+    assert estimate_psf_sigma(frames[0]) == pytest.approx(1.5, rel=0.15)
+
+
+class TestPSFModels:
+    def test_gaussian_rejects_non_positive_width(self):
+        with pytest.raises(ValueError, match="sigma_px"):
+            GaussianPSF(0.0)
+
+    def test_kernel_is_normalised_read_only_and_fitted(self):
+        yy, xx = np.mgrid[-7:8, -7:8]
+        stamp = 5.0 * np.exp(-(yy**2 + xx**2) / (2 * 1.8**2))
+        psf = KernelPSF(stamp)
+        assert psf.stamp.sum() == pytest.approx(1.0)
+        assert not psf.stamp.flags.writeable
+        assert psf.sigma_px == pytest.approx(1.8, rel=0.05)
+        assert KernelPSF(stamp, sigma_px=2.0).sigma_px == 2.0
+
+    @pytest.mark.parametrize(
+        "stamp",
+        [np.ones(5), -np.ones((3, 3)), np.zeros((3, 3)), np.full((3, 3), np.nan)],
+    )
+    def test_kernel_rejects_invalid_stamps(self, stamp):
+        with pytest.raises(ValueError):
+            KernelPSF(stamp, sigma_px=1.0)

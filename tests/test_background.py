@@ -24,23 +24,23 @@ def _make_frame(shape, bg, noise_std, rng):
 
 
 class TestEstimateBackground:
-    def test_uniform_frame(self):
-        """Pure uniform background — estimate must be very close to truth."""
-        rng = np.random.default_rng(0)
-        bg = 0.05
-        frame = _make_frame((128, 128), bg, noise_std=5e-4, rng=rng)
-        est = estimate_background(frame)
-        assert abs(est.level - bg) < 0.005, f"Expected ~{bg}, got {est.level:.4f}"
+    # A uniform frame's level is a median over thousands of pixels, so it is
+    # accurate to a small fraction of the per-pixel noise (measured ~1e-5 vs
+    # noise 5e-4). Tolerances are relative to the noise, not the level: a fixed
+    # 0.01 would accept 100 % error at bg=0.01.
 
-    @pytest.mark.parametrize("bg", [0.01, 0.05, 0.15, 0.30])
-    def test_various_background_levels(self, bg):
-        """Estimator should track background across the full dynamic range."""
+    @pytest.mark.parametrize("bg", [0.01, 0.30])
+    @pytest.mark.parametrize(
+        "shape",
+        [(32, 32), (64, 128), (128, 32), (128, 128)],
+        ids=["min_32x32", "wide", "tall", "square"],
+    )
+    def test_level_tracks_uniform_background(self, shape, bg):
+        """Across dynamic range and frame shapes (incl. the 4 px minimum box)."""
         rng = np.random.default_rng(1)
-        frame = _make_frame((128, 128), bg, noise_std=1e-3, rng=rng)
+        frame = _make_frame(shape, bg, noise_std=1e-3, rng=rng)
         est = estimate_background(frame)
-        assert abs(est.level - bg) < 0.01, (
-            f"bg={bg}: expected ~{bg}, got {est.level:.4f}"
-        )
+        assert abs(est.level - bg) < 0.5 * 1e-3, f"bg={bg}: got {est.level:.6f}"
 
     def test_bright_sources_ignored(self):
         """Sigma-clipped estimator must reject bright emitters."""
@@ -62,40 +62,11 @@ class TestEstimateBackground:
         ]:
             frame[r - 2 : r + 3, c - 2 : c + 3] += 0.30
         est = estimate_background(frame)
-        assert abs(est.level - bg) < 0.01, (
-            f"Sources not rejected: expected ~{bg}, got {est.level:.4f}"
+        # A plain mean would be pulled up by 10 * 25 * 0.30 / 16384 ≈ 4.6e-3
+        # (~10× the noise); require the level to stay within one noise σ.
+        assert abs(est.level - bg) < 5e-4, (
+            f"Sources not rejected: expected ~{bg}, got {est.level:.6f}"
         )
-
-    def test_returns_named_tuple(self):
-        """Return value must be a BackgroundEstimate with float fields."""
-        frame = np.ones((64, 64), dtype=np.float32) * 0.1
-        est = estimate_background(frame)
-        assert isinstance(est.level, float)
-        assert isinstance(est.noise_std, float)
-
-    def test_noise_std_positive(self):
-        """noise_std must be strictly positive."""
-        rng = np.random.default_rng(5)
-        frame = _make_frame((64, 64), bg=0.05, noise_std=1e-3, rng=rng)
-        est = estimate_background(frame)
-        assert est.noise_std > 0
-
-    def test_noise_std_tracks_noise(self):
-        """noise_std should be larger for noisier frames."""
-        rng = np.random.default_rng(6)
-        frame_low = _make_frame((128, 128), bg=0.05, noise_std=1e-3, rng=rng)
-        frame_high = _make_frame((128, 128), bg=0.05, noise_std=1e-2, rng=rng)
-        est_low = estimate_background(frame_low)
-        est_high = estimate_background(frame_high)
-        assert est_high.noise_std > est_low.noise_std
-
-    def test_non_square_frame(self):
-        """Estimator must handle non-square inputs without error."""
-        rng = np.random.default_rng(7)
-        bg = 0.04
-        frame = _make_frame((64, 128), bg, noise_std=5e-4, rng=rng)
-        est = estimate_background(frame)
-        assert abs(est.level - bg) < 0.01
 
     def test_gradient_background(self):
         """Slowly varying background — median over boxes should stay close to
@@ -109,27 +80,17 @@ class TestEstimateBackground:
         est = estimate_background(frame)
         # The true background median is the spatial median of the gradient (0.04)
         true_bg_median = 0.04
-        assert abs(est.level - true_bg_median) < 0.01, (
-            f"Gradient bg: expected ~{true_bg_median:.4f} (spatial median), got {est.level:.4f}"
+        # The gradient spans 0.02–0.06, so a tolerance of 0.01 would not tell a
+        # median from a mean-of-extremes; stay well inside a quarter of the span.
+        assert abs(est.level - true_bg_median) < 1e-3, (
+            f"Gradient bg: expected ~{true_bg_median:.4f} (spatial median), "
+            f"got {est.level:.4f}"
         )
 
-    def test_small_frame(self):
-        """Minimum viable frame — box_size falls back to 4 px, no crash."""
-        rng = np.random.default_rng(9)
-        bg = 0.05
-        # 32×32: box = max(32//8, 4) = 4
-        frame = _make_frame((32, 32), bg, noise_std=1e-3, rng=rng)
+    @pytest.mark.parametrize("noise", [5e-4, 1e-3, 1e-2])
+    def test_noise_std_matches_true_noise(self, noise):
+        """noise_std is the pixel RMS: within 10% of the injected Gaussian σ."""
+        rng = np.random.default_rng(0)
+        frame = _make_frame((128, 128), bg=0.05, noise_std=noise, rng=rng)
         est = estimate_background(frame)
-        assert abs(est.level - bg) < 0.02, (
-            f"Small frame: expected ~{bg}, got {est.level:.4f}"
-        )
-
-    def test_box_size_uses_both_dimensions(self):
-        """For a tall narrow frame, box_size must respect the column dimension."""
-        rng = np.random.default_rng(11)
-        bg = 0.06
-        # 128 rows × 32 cols: box should be (16, 4) not (16, 16)
-        frame = _make_frame((128, 32), bg, noise_std=5e-4, rng=rng)
-        # If box_size were (16, 16) this would raise; (16, 4) should be fine
-        est = estimate_background(frame)
-        assert abs(est.level - bg) < 0.01
+        assert est.noise_std == pytest.approx(noise, rel=0.10)

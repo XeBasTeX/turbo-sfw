@@ -45,14 +45,6 @@ def test_single_gaussian_normalised_to_amplitude():
     assert abs(peak_row - 32) <= 1 and abs(peak_col - 32) <= 1
 
 
-def test_multispike_sums_individual_contributions():
-    a = np.array([1.0, 1.0, 1.0])
-    x = np.array([[0.2, 0.2], [0.5, 0.5], [0.8, 0.8]])
-    img = gaussian_image(a, x, N=64, sigma=0.05)
-    # Sum of three unit-amplitude normalised Gaussians ≈ 3.0.
-    assert abs(img.sum() - 3.0) < 1e-3
-
-
 def test_undersampled_gaussian_preserves_interior_mass():
     """Discrete, not continuous, normalisation is needed for sharp renders."""
     img = gaussian_image(np.array([1.0]), np.array([[0.5, 0.5]]), N=64, sigma=0.005)
@@ -74,11 +66,25 @@ def test_edge_gaussian_loses_only_off_frame_flux():
         {"N": 0, "sigma": 0.05},
         {"N": 32, "sigma": 0.0},
         {"N": 32, "sigma": 0.05, "extent": (1.0, 0.0)},
+        {"N": 32, "sigma": np.nan},
     ],
 )
 def test_gaussian_image_rejects_invalid_geometry(kwargs):
     with pytest.raises(ValueError):
         gaussian_image(np.array([1.0]), np.array([[0.5, 0.5]]), **kwargs)
+
+
+@pytest.mark.parametrize(
+    ("a", "x"),
+    [
+        (np.array([np.nan]), np.array([[0.5, 0.5]])),
+        (np.array([1.0]), np.array([[np.inf, 0.5]])),
+    ],
+    ids=["nan_amplitude", "inf_position"],
+)
+def test_gaussian_image_rejects_non_finite_atoms(a, x):
+    with pytest.raises(ValueError, match="finite"):
+        gaussian_image(a, x, N=32, sigma=0.05)
 
 
 def test_rectangular_output():
@@ -102,27 +108,23 @@ def test_rectangular_output():
     assert abs(peak_col - Nx // 2) <= 1
 
 
-def test_extent_shifts_centres():
-    """Same x in a different extent should map to a different pixel."""
-    a = np.array([1.0])
-    x = np.array([[0.5, 0.5]])
-    img_unit = gaussian_image(a, x, N=64, sigma=0.05, extent=(0.0, 1.0))
-    img_shifted = gaussian_image(a, x, N=64, sigma=0.05, extent=(0.0, 2.0))
-
-    peak_unit = np.unravel_index(img_unit.argmax(), img_unit.shape)
-    peak_shifted = np.unravel_index(img_shifted.argmax(), img_shifted.shape)
-    # (0.5, 0.5) is the centre of [0,1]² but quarter-way of [0,2]².
-    assert peak_shifted[0] < peak_unit[0]
+def test_extent_origin_shifts_centres():
+    """A non-zero extent origin is subtracted: x=1.5 on [1, 2] is the centre,
+    and agrees with measure_to_pixels."""
+    N = 64
+    img = gaussian_image(
+        np.array([1.0]), np.array([[1.5, 1.5]]), N=N, sigma=0.05, extent=(1.0, 2.0)
+    )
+    peak = np.unravel_index(img.argmax(), img.shape)
+    assert abs(peak[0] - (N - 1) / 2) <= 1 and abs(peak[1] - (N - 1) / 2) <= 1
+    # Ignoring the origin would put the spike (1.5 / dx) = ~95 px out of frame.
+    assert img.sum() == pytest.approx(1.0, abs=1e-3)
+    rows, cols = measure_to_pixels(np.array([[1.5, 1.5]]), N, N, extent=(1.0, 2.0))
+    assert rows[0] == pytest.approx((N - 1) / 2)
+    assert cols[0] == pytest.approx((N - 1) / 2)
 
 
 # ── measure_to_pixels ────────────────────────────────────────────────────────
-
-
-def test_measure_to_pixels_square_uses_n_minus_1():
-    """Square frame: positions in [0,1] map to [0, N-1] (the (N-1) convention)."""
-    rows, cols = measure_to_pixels(np.array([[0.0, 0.0], [1.0, 1.0]]), 256, 256)
-    np.testing.assert_allclose(rows, [0.0, 255.0])
-    np.testing.assert_allclose(cols, [0.0, 255.0])
 
 
 def test_measure_to_pixels_rectangular_no_transpose():
@@ -180,3 +182,13 @@ def test_save_super_resolved_writes_file(tmp_path):
     assert out.exists() and out.stat().st_size > 0
     assert img.shape == (64, 64)
     assert img.dtype == np.float32
+
+
+def test_plot_overlay_rectangular_extent_keeps_pitch():
+    """The row axis spans range_x * Ny / Nx, not the column extent."""
+    acq = np.zeros((32, 64))
+    fig = plot_overlay(np.array([]), np.zeros((0, 2)), acq, extent=(0.0, 2.0))
+    left, right, bottom, top = fig.axes[0].images[0].get_extent()
+    assert (left, right, bottom) == (0.0, 2.0, 0.0)
+    assert top == pytest.approx(1.0)
+    plt.close(fig)

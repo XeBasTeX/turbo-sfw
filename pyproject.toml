@@ -23,9 +23,8 @@ classifiers = [
 ]
 dependencies = [
     "numpy>=2.1",
-    "scikit-image>=0.24",
+    "scipy>=1.14",
     "photutils>=2.3",
-    "tqdm>=4.66",
     "tifffile>=2024.8",
 ]
 
@@ -106,9 +105,9 @@ fallback_version = "0.1.0"
 build = ["cp312-*", "cp313-*"]
 skip = ["*-musllinux*", "*-win32", "*-manylinux_i686"]
 build-verbosity = 1
-test-requires = "pytest>=9 pytest-qt"
-# Only smoke-test C++ extension import — Qt/napari tests run separately in CI.
-test-command = "python -c \"import sfw; import sfw._cpp_sfw; print('OK', sfw._cpp_sfw)\""
+# Smoke-test the built wheel: the extension must import and solve a frame.
+# The full test suite runs in ci.yml.
+test-command = "python -c \"import numpy as np; from sfw import _cpp_sfw as e; r = e.run_sfw(np.zeros((16, 16)), 1e-3); assert r.stop_reason == 'certificate'; print('OK', e.fft_backend)\""
 
 [tool.cibuildwheel.linux]
 # manylinux_2_28 ships gcc-12 in PATH, which is enough for the C++20 features
@@ -125,6 +124,16 @@ before-all = "dnf install -y eigen3-devel fftw-devel"
 [tool.cibuildwheel.macos]
 before-all = "brew install eigen ceres-solver fftw"
 environment = { MACOSX_DEPLOYMENT_TARGET = "14.0" }
+
+# ---------------------------------------------------------------------------
+# Security scan: `bandit -c pyproject.toml -r .`
+# ---------------------------------------------------------------------------
+[tool.bandit]
+exclude_dirs = [".venv", ".uv-cache", ".cache", "build"]
+
+[tool.bandit.assert_used]
+# pytest relies on plain asserts.
+skips = ["*/tests/test_*.py"]
 
 # ---------------------------------------------------------------------------
 # Test config.

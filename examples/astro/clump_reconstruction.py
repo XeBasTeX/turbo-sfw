@@ -46,7 +46,7 @@ def main() -> None:
         "--fwhm", type=float, default=5.0, help="PSF FWHM in pixels (notebook: 5)"
     )
     p.add_argument("--regul", type=float, default=8e-2, help="L1 regularisation λ")
-    p.add_argument("--max-spikes", type=int, default=200, help="max SFW iterations")
+    p.add_argument("--max-iter", type=int, default=200, help="max SFW iterations")
     p.add_argument("--backend", default="cpp", choices=["cpp", "ceres"])
     p.add_argument(
         "--super-factor", type=int, default=10, help="super-resolution factor"
@@ -62,21 +62,21 @@ def main() -> None:
 
     # ── PSF σ (Gaussian, normalised domain [0, 1]) ───────────────────────────
     sigma_px = args.fwhm / 2.3548
-    sigma = astro.sigma_px_to_norm(sigma_px, Nx)
+    sigma = sfw.Grid.unit(Nx).sigma_from_px(sigma_px, Nx)
     print(f"[+] PSF: FWHM={args.fwhm} px -> σ={sigma_px:.3f} px -> σ_norm={sigma:.4f}")
 
     # ── Run SFW ──────────────────────────────────────────────────────────────
     run = sfw.create_runner(
-        Ny, Nx, 0.0, 1.0, sigma, backend=args.backend, max_spikes=args.max_spikes
+        sfw.Grid.unit(Nx), sigma, backend=args.backend, max_iter=args.max_iter
     )
     res = run(img, args.regul)
     print(
-        f"[+] SFW: {res.n_spikes} clumps, max|η|={res.max_eta:.3f} "
-        f"({'converged' if res.max_eta < 1.0 else 'not converged'}), "
+        f"[+] SFW: {res.n_spikes} clumps, max η={res.max_eta:.3f} "
+        f"(stop_reason={res.stop_reason}), "
         f"runtime={res.runtime:.2f}s"
     )
 
-    a, x = np.asarray(res.a), np.asarray(res.x)
+    a, x = np.asarray(res.a), res.positions
 
     # ── Diagnostics ──────────────────────────────────────────────────────────
     model = astro.gaussian_forward(a, x, Ny, Nx, sigma=sigma)

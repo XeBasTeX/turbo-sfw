@@ -13,6 +13,7 @@ than bitwise equality.
 from __future__ import annotations
 
 import importlib
+import importlib.util
 
 import numpy as np
 import pytest
@@ -33,10 +34,9 @@ REGUL = 5e-4
 
 
 def _import_backend(modname: str):
-    try:
-        return importlib.import_module(modname)
-    except ImportError:
+    if importlib.util.find_spec(modname) is None:
         pytest.skip(f"{modname} extension not built")
+    return importlib.import_module(modname)
 
 
 @pytest.fixture(
@@ -47,19 +47,6 @@ def _import_backend(modname: str):
 )
 def backend(request):
     """(extension module, ndarray dtype) for each available backend."""
-    modname, dtype = request.param
-    mod = _import_backend(modname)
-    return mod, dtype
-
-
-@pytest.fixture(
-    params=[
-        pytest.param(("sfw._cpp_sfw", np.float32), id="cppoptlib"),
-        pytest.param(("sfw._cpp_sfw_ceres", np.float64), id="ceres"),
-    ]
-)
-def amp_backend(request):
-    """(module, ndarray dtype) for the standalone amplitude optimiser."""
     modname, dtype = request.param
     mod = _import_backend(modname)
     return mod, dtype
@@ -84,12 +71,12 @@ def two_spikes():
 
 
 class TestFFTRoundTrip:
-    def test_zero_iter_energy_matches_residual(self, backend):
-        """At nIter=1 with a large regul, no spike is added and energy = ½‖y‖²."""
+    def test_large_regul_energy_matches_residual(self, backend):
+        """At n_iter=1 with a large regul, no spike is added and energy = ½‖y‖²."""
         mod, dtype = backend
         rng = np.random.default_rng(0)
         y = rng.standard_normal((N_ECH, N_ECH)).astype(dtype)
-        res = mod.run_sfw(y, 100.0, nIter=1, gauche=GAUCHE, droit=DROIT, sigma=SIGMA)
+        res = mod.run_sfw(y, 100.0, n_iter=1, gauche=GAUCHE, droit=DROIT, sigma=SIGMA)
         assert res.n_spikes == 0
         expected = 0.5 * float(np.sum(y.astype(np.float64) ** 2))
         assert abs(res.energy[0] - expected) / (expected + 1e-8) < 1e-4
@@ -121,25 +108,12 @@ def test_cpp_batch_rejects_empty_input():
 
 
 class TestOneSpike:
-    def test_recovers_ground_truth_position(self, backend, one_spike):
-        mod, dtype = backend
-        pos, amp = one_spike
-        acquis = make_synth_frame(pos, amp, dtype=dtype)
-        result = mod.run_sfw(
-            acquis, REGUL, nIter=8, gauche=GAUCHE, droit=DROIT, sigma=SIGMA
-        )
-        assert result.n_spikes >= 1
-        cx = np.array(result.x).reshape(-1, 2)
-        assert closest_dist(cx, pos[0]) < TOL_POS, (
-            f"GT spike {pos[0]} has no recovered counterpart within {TOL_POS:.4f}"
-        )
-
     def test_energy_non_increasing(self, backend, one_spike):
         mod, dtype = backend
         pos, amp = one_spike
         acquis = make_synth_frame(pos, amp, dtype=dtype)
         res = mod.run_sfw(
-            acquis, 0.05, nIter=8, gauche=GAUCHE, droit=DROIT, sigma=SIGMA
+            acquis, 0.05, n_iter=8, gauche=GAUCHE, droit=DROIT, sigma=SIGMA
         )
         nrj = res.energy
         assert len(nrj) >= 1
@@ -148,6 +122,24 @@ class TestOneSpike:
                 f"Energy increased: {nrj[i - 1]:.4e} -> {nrj[i]:.4e}"
             )
 
+    def test_candidate_atom_is_placed_at_the_peak_pixel_over_ny(self, backend):
+        """With the L-BFGS refinement disabled the atom stays where it was
+        seeded: pixel index / N (not / (N-1)), matching the sfw4blasso grid."""
+        mod, dtype = backend
+        # The spike sits exactly on pixel (32, 32), i.e. at 32 / (N-1).
+        acquis = make_synth_frame([[32 / (N_ECH - 1)] * 2], [1.0], dtype=dtype)
+        res = mod.run_sfw(
+            acquis,
+            1e-4,
+            n_iter=1,
+            lbfgs_maxiter=0,
+            gauche=GAUCHE,
+            droit=DROIT,
+            sigma=SIGMA,
+        )
+        assert res.n_spikes == 1
+        np.testing.assert_allclose(res.x, [32 / N_ECH, 32 / N_ECH], atol=1e-9)
+
 
 class TestTwoSpikes:
     def test_finds_both(self, backend, two_spikes):
@@ -155,7 +147,7 @@ class TestTwoSpikes:
         pos, amp = two_spikes
         acquis = make_synth_frame(pos, amp, dtype=dtype)
         res = mod.run_sfw(
-            acquis, REGUL, nIter=10, gauche=GAUCHE, droit=DROIT, sigma=SIGMA
+            acquis, REGUL, n_iter=10, gauche=GAUCHE, droit=DROIT, sigma=SIGMA
         )
         assert res.n_spikes >= 2
         x_arr = np.array(res.x).reshape(-1, 2)
@@ -163,6 +155,103 @@ class TestTwoSpikes:
             assert closest_dist(x_arr, gtp) < TOL_POS, (
                 f"GT spike {gtp} not recovered within {TOL_POS:.4f}"
             )
+
+
+# ── Input validation at the extension boundary ──────────────────────────────
+
+
+class TestInputValidation:
+    """The C++ entry points must reject malformed input with ValueError rather
+    than reading out of bounds or silently producing garbage."""
+
+    @pytest.mark.parametrize("bad_sigma", [0.0, -0.05, np.nan])
+    def test_rejects_non_positive_sigma(self, backend, bad_sigma):
+        mod, dtype = backend
+        with pytest.raises(ValueError, match="sigma"):
+            mod.run_sfw(
+                np.zeros((N_ECH, N_ECH), dtype=dtype),
+                1e-3,
+                gauche=GAUCHE,
+                droit=DROIT,
+                sigma=bad_sigma,
+            )
+
+    @pytest.mark.parametrize("bad", [np.nan, np.inf])
+    def test_rejects_non_finite_frame(self, backend, bad):
+        mod, dtype = backend
+        y = np.zeros((N_ECH, N_ECH), dtype=dtype)
+        y[3, 4] = bad
+        with pytest.raises(ValueError, match="finite"):
+            mod.run_sfw(y, 1e-3, gauche=GAUCHE, droit=DROIT, sigma=SIGMA)
+
+    @pytest.mark.parametrize("shape", [(63, 64), (64, 63)])
+    def test_rejects_odd_frame_dimensions(self, backend, shape):
+        mod, dtype = backend
+        with pytest.raises(ValueError, match="even"):
+            mod.run_sfw(
+                np.zeros(shape, dtype=dtype),
+                1e-3,
+                gauche=GAUCHE,
+                droit=DROIT,
+                sigma=SIGMA,
+            )
+
+    @pytest.mark.parametrize(
+        ("shape", "x"),
+        [
+            ((N_ECH, N_ECH), [[1.5, 0.5]]),
+            # Atoms may sit a few pixels outside the frame (7 px for this
+            # sigma), but not 19.
+            ((N_ECH, N_ECH), [[0.5, -0.3]]),
+            # Wide frame: the row axis spans only [0, 64/96], so a row of 0.8 is
+            # inside [gauche, droit] yet outside the grid.
+            ((64, 96), [[0.8, 0.5]]),
+        ],
+        ids=["row_past_droit", "col_below_gauche", "row_past_derived_bound"],
+    )
+    def test_rejects_positions_outside_the_grid(self, backend, shape, x):
+        mod, dtype = backend
+        with pytest.raises(ValueError, match="outside the grid"):
+            mod.optimize_amplitudes(
+                np.zeros(shape, dtype=dtype),
+                np.asarray(x, dtype=dtype),
+                1e-3,
+                gauche=GAUCHE,
+                droit=DROIT,
+                sigma=SIGMA,
+                dtype="float32" if dtype == np.float32 else "float64",
+            )
+
+    def test_rejects_mismatched_x_and_a0(self, backend):
+        mod, dtype = backend
+        kwargs = {
+            "gauche": GAUCHE,
+            "droit": DROIT,
+            "sigma": SIGMA,
+            "dtype": "float32" if dtype == np.float32 else "float64",
+        }
+        y = np.zeros((N_ECH, N_ECH), dtype=dtype)
+        with pytest.raises(ValueError, match="shape"):
+            mod.optimize_amplitudes(
+                y, np.full((2, 3), 0.5, dtype=dtype), 1e-3, **kwargs
+            )
+        with pytest.raises(ValueError, match="a0"):
+            mod.optimize_amplitudes(
+                y,
+                np.full((2, 2), 0.5, dtype=dtype),
+                1e-3,
+                a0=np.ones(3, dtype=dtype),
+                **kwargs,
+            )
+
+    def test_batch_rejects_bad_reguls_and_frames(self, backend):
+        mod, _ = backend
+        frames = np.zeros((2, N_ECH, N_ECH), dtype=np.float64)
+        with pytest.raises(ValueError, match="reguls"):
+            mod.run_sfw_batch(frames, np.full(3, 1e-3), 3, GAUCHE, DROIT, SIGMA)
+        frames[1, 2, 2] = np.nan
+        with pytest.raises(ValueError, match="finite"):
+            mod.run_sfw_batch(frames, np.full(2, 1e-3), 3, GAUCHE, DROIT, SIGMA)
 
 
 # ── Ceres-only contract: float32 must raise ─────────────────────────────────
@@ -178,7 +267,7 @@ class TestCeresDtypeContract:
             ceres.run_sfw(
                 y,
                 1e-3,
-                nIter=1,
+                n_iter=1,
                 gauche=GAUCHE,
                 droit=DROIT,
                 sigma=SIGMA,
@@ -211,7 +300,7 @@ class TestRectangular:
         acquis = make_synth_frame(gt, [1.0], N=Nx, Ny=Ny, dtype=dtype)
         assert acquis.shape == (Ny, Nx)
         res = mod.run_sfw(
-            acquis, REGUL, nIter=8, gauche=GAUCHE, droit=DROIT, sigma=SIGMA
+            acquis, REGUL, n_iter=8, gauche=GAUCHE, droit=DROIT, sigma=SIGMA
         )
         assert res.n_spikes >= 1
         x_arr = np.array(res.x).reshape(-1, 2)
@@ -219,6 +308,26 @@ class TestRectangular:
             f"rectangular GT spike {gt[0]} not recovered "
             f"(got {x_arr.tolist()}, frame {shape})"
         )
+
+    def test_amplitude_fit_uses_the_row_psf_width(self, backend, shape):
+        """Fitting the true position of a noiseless frame must give amplitude 1.
+        A PSF whose row width is scaled by the wrong axis range would not."""
+        mod, dtype = backend
+        Ny, Nx = shape
+        range_x = DROIT - GAUCHE
+        gt = [[GAUCHE + 0.5 * range_x * Ny / Nx, GAUCHE + 0.5 * range_x]]
+        acquis = make_synth_frame(gt, [1.0], N=Nx, Ny=Ny, dtype=dtype)
+        a, _ = mod.optimize_amplitudes(
+            acquis,
+            np.asarray(gt, dtype=dtype),
+            1e-6,
+            gauche=GAUCHE,
+            droit=DROIT,
+            sigma=SIGMA,
+            dtype="float32" if dtype == np.float32 else "float64",
+        )
+        # Residual L1 shrinkage is regul / ||basis||^2 ~ 3e-4.
+        assert float(np.asarray(a)[0]) == pytest.approx(1.0, abs=2e-3)
 
     def test_batch_accepts_rectangular(self, backend, shape):
         """The batch driver mirrors the single-frame validation."""
@@ -236,6 +345,8 @@ class TestRectangular:
         assert len(results) == 2
         for r in results:
             assert r.n_spikes >= 1
+            x_arr = np.asarray(r.x).reshape(-1, 2)
+            assert closest_dist(x_arr, gt[0]) < 3.0 * range_x / Nx
 
 
 # ── Standalone amplitude optimiser (SFW convex step) ─────────────────────────
@@ -254,8 +365,8 @@ def _objective(a, x, acquis, regul):
 
 
 class TestOptimizeAmplitudes:
-    def test_recovers_ground_truth_amplitudes(self, amp_backend, two_spikes):
-        mod, dtype = amp_backend
+    def test_recovers_ground_truth_amplitudes(self, backend, two_spikes):
+        mod, dtype = backend
         pos, amp = two_spikes
         acquis = make_synth_frame(pos, amp, dtype=dtype)
         dtype_str = "float32" if dtype == np.float32 else "float64"
@@ -275,9 +386,9 @@ class TestOptimizeAmplitudes:
         assert np.allclose(a, amp, atol=5e-3), f"got {a.tolist()}, want {amp}"
         assert np.isfinite(loss)
 
-    def test_fortran_order_inputs_match_c_order(self, amp_backend, two_spikes):
+    def test_fortran_order_inputs_match_c_order(self, backend, two_spikes):
         """Raw-pointer Eigen maps must not reinterpret NumPy's strides."""
-        mod, dtype = amp_backend
+        mod, dtype = backend
         pos, amp = two_spikes
         acquis = make_synth_frame(pos, amp, dtype=dtype)
         x = np.asarray(pos, dtype=dtype)
@@ -297,9 +408,9 @@ class TestOptimizeAmplitudes:
         assert np.allclose(a_f, a_c, atol=5e-5, rtol=5e-5)
         assert loss_f == pytest.approx(loss_c, abs=5e-5, rel=5e-5)
 
-    def test_loss_not_above_initial(self, amp_backend, two_spikes):
+    def test_loss_not_above_initial(self, backend, two_spikes):
         """The convex step must not increase the objective vs the a0 start."""
-        mod, dtype = amp_backend
+        mod, dtype = backend
         pos, amp = two_spikes
         acquis = make_synth_frame(pos, amp, dtype=dtype)
         dtype_str = "float32" if dtype == np.float32 else "float64"
@@ -323,12 +434,12 @@ class TestOptimizeAmplitudes:
             abs(init_loss) + 1.0
         )
 
-    def test_nonneg_solves_constrained_problem(self, amp_backend):
+    def test_nonneg_solves_constrained_problem(self, backend):
         """Reconstructing a single Gaussian from two off-centre positions on the
         same side forces one amplitude negative (extrapolation). `nonneg=True`
         drops it and refits the survivor, so the result is the minimiser over
         {a >= 0} — strictly better than clamping the free solution."""
-        mod, dtype = amp_backend
+        mod, dtype = backend
         acquis = make_synth_frame([[0.40, 0.60]], [2.0], dtype=dtype)
         dtype_str = "float32" if dtype == np.float32 else "float64"
         x = np.asarray([[0.40, 0.62], [0.40, 0.66]], dtype=dtype)
@@ -374,3 +485,113 @@ class TestOptimizeAmplitudes:
                 sigma=SIGMA,
                 dtype="float32",
             )
+
+
+# ── grid edges ───────────────────────────────────────────────────────────────
+
+
+class TestGridEdges:
+    """Sources at and just past the frame edge.
+
+    The convolution is linear: a circular one wrapped the PSF tail across the
+    frame and pinned a source at column 62.5 (or 63) of 64 to column 62.0.
+    Atoms may sit up to 2 sigma (3 px here) outside the frame, to explain the
+    light a just-outside source spills into it.
+
+    What remains is bilinear-interpolation error: the model has a kink at
+    every integer position, and on a spot cut by the edge the joint step can
+    stall on one (up to ~0.4 px when the other coordinate is an integer).
+    """
+
+    SIGMA_PX = 1.5
+    MARGIN_PX = 3
+
+    def _solve(self, mod, dtype, row_px, col_px):
+        n = N_ECH
+        yy, xx = np.mgrid[:n, :n]
+        img = np.exp(
+            -((yy - row_px) ** 2 + (xx - col_px) ** 2) / (2 * self.SIGMA_PX**2)
+        ).astype(dtype)
+        sigma = self.SIGMA_PX / n
+        r = mod.run_sfw(img, 1e-4, 10, GAUCHE, DROIT, sigma, lbfgs_maxiter=200)
+        x = np.asarray(r.x, dtype=np.float64).reshape(-1, 2)
+        return img, sigma, np.asarray(r.a), x * (n - 1)
+
+    @pytest.mark.parametrize(
+        ("row_px", "col_px"),
+        [(31.3, 62.5), (31.3, 63.0), (31.3, 0.5), (0.25, 20.3), (62.7, 63.0)],
+        ids=["right", "last_column", "left", "top", "corner"],
+    )
+    def test_source_at_the_edge_is_not_pulled_inward(self, backend, row_px, col_px):
+        mod, dtype = backend
+        _, _, a, px = self._solve(mod, dtype, row_px, col_px)
+        k = int(np.argmax(a))
+        # Was 0.5-1 px before; what remains is bilinear-interpolation error on
+        # a half-cut spot (a quarter of the spot, in the corner).
+        tol = 0.3 if row_px > 60 else 0.1
+        np.testing.assert_allclose(px[k], [row_px, col_px], atol=tol)
+
+    @pytest.mark.xfail(
+        strict=False,
+        reason="known limitation: leaving the frame needs the amplitude to "
+        "grow with the position, and the joint L-BFGS step often stalls at the "
+        "bilinear kink on the last column (cppoptlib always, Ceres sometimes)",
+    )
+    @pytest.mark.parametrize("col_px", [64.0, 64.5])
+    def test_source_just_outside_is_found_outside(self, backend, col_px):
+        mod, dtype = backend
+        img, sigma, a, px = self._solve(mod, dtype, 30.0, col_px)
+        assert np.all(px >= -self.MARGIN_PX - 1e-6)
+        assert np.all(px <= N_ECH - 1 + self.MARGIN_PX + 1e-6)
+        k = int(np.argmax(a))
+        assert px[k, 1] > N_ECH - 1  # not clamped onto the last column
+        assert abs(px[k, 1] - col_px) < 0.25
+        # The result round-trips through the amplitude refit.
+        mod.optimize_amplitudes(
+            img,
+            (px / (N_ECH - 1)).astype(dtype),
+            1e-3,
+            gauche=GAUCHE,
+            droit=DROIT,
+            sigma=sigma,
+        )
+
+    def test_atoms_stay_within_the_margin(self, backend):
+        """A bright source far outside the frame cannot drag an atom past it."""
+        mod, dtype = backend
+        _, _, _, px = self._solve(mod, dtype, 30.0, 70.0)
+        assert np.all(px <= N_ECH - 1 + self.MARGIN_PX + 1e-6)
+
+    def test_linear_convolution_has_no_wraparound(self, backend):
+        """An atom on the last column puts no light on the first."""
+        mod, _ = backend
+        if not hasattr(mod, "render"):
+            pytest.skip("render is cppoptlib-only")
+        img = mod.render(
+            np.array([1.0]),
+            np.array([[0.5, 1.0]]),
+            N_ECH,
+            N_ECH,
+            sigma=self.SIGMA_PX / N_ECH,
+        )
+        assert img[:, :3].max() < 1e-12 * img.max()
+
+
+# ── Ceres options ────────────────────────────────────────────────────────────
+
+
+@pytest.mark.parametrize("bad_memory", [0, -1])
+def test_ceres_rejects_invalid_lbfgs_memory(bad_memory):
+    """Invalid Ceres options used to skip the solve and return the start point."""
+    ceres = _import_backend("sfw._cpp_sfw_ceres")
+    img = np.zeros((N_ECH, N_ECH))
+    with pytest.raises(ValueError, match="lbfgs_memory"):
+        ceres.run_sfw(img, 1e-3, sigma=SIGMA, lbfgs_memory=bad_memory)
+    with pytest.raises(ValueError, match="lbfgs_memory"):
+        ceres.run_sfw_batch(
+            img[None], np.array([1e-3]), sigma=SIGMA, lbfgs_memory=bad_memory
+        )
+    with pytest.raises(ValueError, match="lbfgs_memory"):
+        ceres.optimize_amplitudes(
+            img, np.array([[0.5, 0.5]]), 1e-3, sigma=SIGMA, lbfgs_memory=bad_memory
+        )

@@ -46,7 +46,7 @@ def main() -> None:
     p.add_argument("--image", type=Path, default=_DATA / "large_cutout_nohdr.fits")
     p.add_argument("--filter", default="F444W")
     p.add_argument("--regul", type=float, default=8e-2)
-    p.add_argument("--max-spikes", type=int, default=300)
+    p.add_argument("--max-iter", type=int, default=300)
     p.add_argument("--n-patch", type=int, nargs=2, default=[2, 2])
     p.add_argument("--overlap", type=int, default=16)
     p.add_argument("--grid", type=int, nargs=2, default=[3, 3])
@@ -97,7 +97,7 @@ def main() -> None:
         regul=args.regul,
         n_patch=n_patch,
         overlap=args.overlap,
-        max_spikes=args.max_spikes,
+        max_iter=args.max_iter,
     )
     t_const = time.perf_counter() - t0
     resid_const = img - astro.field_model(fr_const, Ny, Nx)
@@ -110,21 +110,21 @@ def main() -> None:
         regul=args.regul,
         n_patch=n_patch,
         overlap=args.overlap,
-        max_spikes=args.max_spikes,
+        max_iter=args.max_iter,
     )
     t_fov = time.perf_counter() - t0
     resid_fov = img - astro.field_model(fr_fov, Ny, Nx)
 
     # 3) reference: full-frame single σ (no patching).
-    sig_norm = astro.sigma_px_to_norm(sig_center, Nx)
+    sig_norm = sfw.Grid.unit(Nx).sigma_from_px(sig_center, Nx)
     run = sfw.create_runner(
-        Ny, Nx, 0.0, 1.0, sig_norm, backend="cpp", max_spikes=args.max_spikes
+        sfw.Grid.unit(Nx), sig_norm, backend="cpp", max_iter=args.max_iter
     )
     t0 = time.perf_counter()
     res_full = run(img, args.regul)
     t_full = time.perf_counter() - t0
     a_full = np.asarray(res_full.a).reshape(-1)
-    x_full = np.asarray(res_full.x).reshape(-1, 2)
+    x_full = res_full.positions
     resid_full = img - astro.gaussian_forward(a_full, x_full, Ny, Nx, sigma=sig_norm)
 
     print("\n=== non-FoV vs FoV (same patching) + full-frame reference ===")

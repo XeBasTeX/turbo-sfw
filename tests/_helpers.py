@@ -61,3 +61,50 @@ def closest_dist(rec_x: np.ndarray, true_pos) -> float:
     if rec_x.size == 0:
         return float("inf")
     return float(np.linalg.norm(rec_x - np.asarray(true_pos), axis=1).min())
+
+
+def gaussian_stack(
+    n_frames: int,
+    n_spots_per_frame: int,
+    sigma_px: float,
+    N: int = 128,
+    amplitude: float = 100.0,
+    noise: float = 1.0,
+    margin: float = 10.0,
+    seed: int = 0,
+) -> list[np.ndarray]:
+    """Build a stack of frames containing ``n_spots_per_frame`` Gaussians.
+
+    Spots are placed uniformly inside ``[margin, N-margin]`` per axis. Positions
+    and σ are in pixels, unlike ``make_synth_frame`` which works in grid units.
+    """
+    grid = np.arange(N, dtype=np.float64)
+    X, Y = np.meshgrid(grid, grid, indexing="ij")
+    rng = np.random.default_rng(seed)
+    sig2 = 2.0 * sigma_px * sigma_px
+    frames: list[np.ndarray] = []
+    for _ in range(n_frames):
+        img = np.zeros((N, N), dtype=np.float64)
+        for x0, y0 in rng.uniform(margin, N - margin, size=(n_spots_per_frame, 2)):
+            img += amplitude * np.exp(-((X - x0) ** 2 + (Y - y0) ** 2) / sig2)
+        img += rng.normal(0.0, noise, size=img.shape)
+        frames.append(img)
+    return frames
+
+
+PEDESTAL_TRUTH = [[0.25, 0.25], [0.25, 0.75], [0.75, 0.5]]
+
+
+def pedestal_stack(
+    n_frames: int = 4, pedestal: float = 300.0, sigma: float = 0.03
+) -> np.ndarray:
+    """Camera-like stack: three sources on a constant offset, with read noise."""
+    clean = make_synth_frame(PEDESTAL_TRUTH, np.ones(3), sigma=sigma, dtype=np.float64)
+    clean = clean / clean.max() * 1000.0
+    rng = np.random.default_rng(0)
+    return np.stack(
+        [
+            clean + pedestal + 10.0 * rng.standard_normal(clean.shape)
+            for _ in range(n_frames)
+        ]
+    )

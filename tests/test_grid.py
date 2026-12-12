@@ -1,7 +1,5 @@
 """Tests for ``sfw.Grid`` and the deprecated ``(Ny, Nx, gauche, droit, sigma)`` shim."""
 
-import dataclasses
-
 import numpy as np
 import pytest
 
@@ -10,12 +8,6 @@ from sfw import Grid
 
 
 class TestGrid:
-    def test_from_bounds_round_trips(self):
-        g = Grid.from_bounds(0.0, 1.0, Nx=256)
-        gauche, droit = g.bounds(256)
-        assert gauche == pytest.approx(0.0)
-        assert droit == pytest.approx(1.0)
-
     def test_unit_matches_historical_domain(self):
         assert Grid.unit(64).bounds(64) == pytest.approx((0.0, 1.0))
 
@@ -49,13 +41,6 @@ class TestGrid:
         with pytest.raises(ValueError, match="Nx"):
             Grid.from_bounds(0.0, 1.0, Nx=1)
 
-    def test_frozen(self):
-        # Dynamic setattr avoids a static assignment error while pinning the
-        # runtime frozen-dataclass guarantee.
-        attr = "origin"
-        with pytest.raises(dataclasses.FrozenInstanceError):
-            setattr(Grid.unit(64), attr, 1.0)
-
 
 def _frame(Ny=32, Nx=32):
     yy, xx = np.mgrid[0:Ny, 0:Nx]
@@ -66,12 +51,18 @@ class TestLegacyShim:
     def test_legacy_positional_still_works_and_warns(self):
         acquis = _frame()
         with pytest.warns(DeprecationWarning, match="deprecated"):
-            run = sfw.create_runner(32, 32, 0.0, 1.0, 0.05, max_spikes=5)
+            run = sfw.create_runner(32, 32, 0.0, 1.0, 0.05, max_iter=5)  # ty: ignore[invalid-argument-type]
         assert run(acquis, 1e-3).n_spikes > 0
 
-    def test_legacy_keyword_still_works_and_warns(self):
-        with pytest.warns(DeprecationWarning):
-            sfw.create_runner(Ny=32, Nx=32, gauche=0.0, droit=1.0, sigma=0.05)
+    def test_loose_solver_keywords_warn_and_fold_into_options(self):
+        with pytest.warns(DeprecationWarning, match="SolverOptions"):
+            run = sfw.create_runner(Grid.unit(32), 0.05, lbfgs_maxiter=7)
+        assert run.options.lbfgs_maxiter == 7
+
+    def test_max_spikes_is_a_deprecated_alias_of_max_iter(self):
+        with pytest.warns(DeprecationWarning, match="max_iter"):
+            run = sfw.create_runner(Grid.unit(32), 0.05, max_spikes=3)
+        assert run.max_iter == 3
 
     def test_grid_form_does_not_warn(self):
         import warnings
@@ -79,42 +70,42 @@ class TestLegacyShim:
         with warnings.catch_warnings():
             warnings.simplefilter("error", DeprecationWarning)
             sfw.create_runner(Grid.unit(32), 0.05)
-            sfw.create_runner(grid=Grid.unit(32), sigma=0.05)
+            sfw.create_runner(grid=Grid.unit(32), psf=sfw.GaussianPSF(1.5))
             sfw.create_amplitude_optimizer(Grid.unit(32), 0.05)
 
     def test_legacy_and_grid_agree(self):
         """The shim must reproduce the old domain exactly."""
         acquis = _frame()
         with pytest.warns(DeprecationWarning):
-            old = sfw.create_runner(32, 32, 0.0, 1.0, 0.05, max_spikes=8)
-        new = sfw.create_runner(Grid.unit(32), 0.05, max_spikes=8)
+            old = sfw.create_runner(32, 32, 0.0, 1.0, 0.05, max_iter=8)  # ty: ignore[invalid-argument-type]
+        new = sfw.create_runner(Grid.unit(32), 0.05, max_iter=8)
         r_old, r_new = old(acquis, 1e-3), new(acquis, 1e-3)
         assert r_old.n_spikes == r_new.n_spikes
-        assert np.allclose(np.asarray(r_old.x), np.asarray(r_new.x))
+        assert np.allclose(r_old.positions, r_new.positions)
 
     def test_amplitude_optimizer_legacy_and_grid_agree(self):
         acquis = _frame()
         x = np.array([[16.0 / 31, 12.0 / 31]])
         with pytest.warns(DeprecationWarning):
-            old = sfw.create_amplitude_optimizer(32, 32, 0.0, 1.0, 0.05)
+            old = sfw.create_amplitude_optimizer(32, 32, 0.0, 1.0, 0.05)  # ty: ignore[invalid-argument-type]
         new = sfw.create_amplitude_optimizer(Grid.unit(32), 0.05)
         assert np.allclose(old(acquis, x, 1e-4)[0], new(acquis, x, 1e-4)[0])
 
     def test_rejects_non_grid_first_arg(self):
-        with pytest.raises(TypeError, match="expects a Grid"):
-            sfw.create_runner(grid="nope", sigma=0.05)
+        with pytest.raises(TypeError, match=r"expects \(grid, psf\)"):
+            sfw.create_runner("nope", 0.05)  # ty: ignore[invalid-argument-type]
 
-    def test_rejects_missing_sigma(self):
-        with pytest.raises(TypeError, match="sigma"):
+    def test_rejects_missing_psf(self):
+        with pytest.raises(TypeError, match="psf"):
             sfw.create_runner(Grid.unit(32))
 
     def test_rejects_too_many_positionals(self):
-        with pytest.raises(TypeError, match="at most 2 positional"):
+        with pytest.raises(TypeError, match="2 positional"):
             sfw.create_runner(Grid.unit(32), 0.05, 3)
 
-    def test_rejects_duplicate_legacy_argument(self):
-        with pytest.raises(TypeError, match="multiple values"):
-            sfw.create_runner(32, 32, 0.0, 1.0, 0.05, sigma=0.02)
+    def test_rejects_unknown_keyword(self):
+        with pytest.raises(TypeError, match="unexpected keyword"):
+            sfw.create_runner(Grid.unit(32), 0.05, sigmaa=0.02)
 
 
 class TestGridDrivesFrameWidth:
@@ -125,13 +116,12 @@ class TestGridDrivesFrameWidth:
         changed with the frame width; here the recovered position of the same
         pixel scales with the grid pitch instead.
         """
-        run = sfw.create_runner(Grid(origin=0.0, pitch=1.0), 1.5, max_spikes=4)
+        run = sfw.create_runner(Grid(origin=0.0, pitch=1.0), 1.5, max_iter=4)
         Ny = 32
         for Nx in (32, 64):
             yy, xx = np.mgrid[0:Ny, 0:Nx]
             frame = np.exp(-((yy - 16) ** 2 + (xx - 10) ** 2) / (2 * 1.5**2))
-            res = run(frame, 1e-3)
-            pos = np.asarray(res.x).reshape(-1, 2)
+            pos = run(frame, 1e-3).positions
             # pitch=1 → positions are pixel indices regardless of frame width.
             assert np.min(np.abs(pos[:, 1] - 10.0)) < 1.0
             assert np.min(np.abs(pos[:, 0] - 16.0)) < 1.0

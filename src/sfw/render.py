@@ -1,30 +1,129 @@
-"""Pure-numpy + matplotlib rendering for SFW measures.
+"""Rendering of reconstructions.
 
-This module has no Torch or JAX dependency, so the napari plugin and the
-CLI can render reconstructions without pulling either backend in.
-
-Two entry points:
-
-- :func:`gaussian_image` rasterises an off-grid measure ``(a, x)`` onto a
-  pixel grid via localised Gaussian splatting with discrete full-plane mass
-  normalisation. Suitable for quantitative super-resolved exports.
-
-- :func:`plot_overlay` produces a matplotlib figure overlaying the
-  reconstructed Diracs on (an optional) acquisition image.
+- :func:`splat`, the main entry point, renders a :class:`sfw.Reconstruction`,
+  a :class:`sfw.StackReconstruction` or a list of reconstructions as
+  super-resolved images (C++, parallel over frames).
+- :func:`upsampled_pixel_size`: size of a rendered pixel in source pixels, to
+  place a render over its source image (e.g. a napari layer ``scale``).
+- :func:`gaussian_image`: a pure-NumPy single-image renderer with full-plane
+  mass normalisation (border atoms keep only their in-frame flux), suited to
+  quantitative exports with arbitrary ``extent``.
+- :func:`plot_overlay`: matplotlib overlay of atoms on an acquisition.
 """
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 import numpy as np
 
 # matplotlib is only required by save_super_resolved / plot_overlay; importing
-# lazily inside those functions keeps `import sfw` cheap and matches the
-# package's "matplotlib is an optional dep" promise.
+# lazily inside those functions keeps `import sfw` cheap.
 if TYPE_CHECKING:
     import matplotlib.pyplot as plt
+
+    from sfw.grid import Grid
+    from sfw.pipeline import StackReconstruction
+    from sfw.result import Reconstruction
+
+
+def upsampled_pixel_size(shape: tuple[int, int], upsample: int) -> tuple[float, float]:
+    """``(dy, dx)`` size of a :func:`splat` pixel, in source pixels.
+
+    A render maps the ``N`` source pixel centres onto ``N * upsample`` pixel
+    centres spanning the same extent, so a rendered pixel is
+    ``(N - 1) / (N * upsample - 1)`` source pixels: slightly more than
+    ``1 / upsample``. Use it as the scale of a layer overlaid on the source.
+    """
+    ny, nx = (int(n) for n in shape)
+    q = int(upsample)
+    return (ny - 1) / (ny * q - 1), (nx - 1) / (nx * q - 1)
+
+
+def _flatten(
+    rec,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, Grid, tuple[int, int], bool]:
+    """``(a, positions, offsets, grid, shape, single)`` for any result type."""
+    from sfw.pipeline import StackReconstruction
+    from sfw.result import Reconstruction
+
+    if isinstance(rec, Reconstruction):
+        offsets = np.array([0, rec.n_spikes], dtype=np.int64)
+        return rec.a, rec.positions, offsets, rec.grid, rec.shape, True
+    if isinstance(rec, StackReconstruction):
+        counts = np.bincount(rec.frame_idx, minlength=rec.n_frames)
+        offsets = np.concatenate(([0], np.cumsum(counts))).astype(np.int64)
+        return rec.a, rec.positions, offsets, rec.grid, rec.shape, False
+    if (
+        isinstance(rec, Sequence)
+        and rec
+        and all(isinstance(r, Reconstruction) for r in rec)
+    ):
+        first = rec[0]
+        if any(r.grid != first.grid or r.shape != first.shape for r in rec):
+            raise ValueError("all reconstructions must share one grid and frame shape")
+        offsets = np.concatenate(([0], np.cumsum([r.n_spikes for r in rec]))).astype(
+            np.int64
+        )
+        a = np.concatenate([r.a for r in rec])
+        pos = np.concatenate([r.positions for r in rec])
+        return a, pos, offsets, first.grid, first.shape, False
+    raise TypeError(
+        "expected a Reconstruction, a StackReconstruction or a non-empty list of "
+        f"Reconstruction, got {type(rec).__name__}"
+    )
+
+
+def splat(
+    rec: Reconstruction | StackReconstruction | Sequence[Reconstruction],
+    *,
+    sigma_px: float,
+    upsample: int = 4,
+    n_threads: int = 0,
+    radius_sigmas: float = 4.0,
+) -> np.ndarray:
+    """Render atoms as Gaussian splats on an ``upsample``-times finer grid.
+
+    Parameters
+    ----------
+    rec : one reconstruction, or several frames of one stack.
+    sigma_px : width of each splat in *source* pixels, typically the
+        localisation precision, a fraction of the PSF width.
+    upsample : rendered pixels per source pixel along each axis.
+    n_threads : threads across frames (0 = every core).
+    radius_sigmas : splat window half-width; each window sums to the atom's
+        amplitude.
+
+    Returns
+    -------
+    float32 array of shape ``(Ny*q, Nx*q)`` for one reconstruction, else
+    ``(F, Ny*q, Nx*q)``. Pixel ``(0, 0)`` is centred on source pixel
+    ``(0, 0)``; see :func:`upsampled_pixel_size` for the pixel size.
+    """
+    from sfw._backends import load_backend
+
+    if not (np.isfinite(sigma_px) and sigma_px > 0.0):
+        raise ValueError(f"sigma_px must be finite and > 0, got {sigma_px!r}")
+    if int(upsample) != upsample or upsample < 1:
+        raise ValueError(f"upsample must be an int >= 1, got {upsample!r}")
+    a, pos, offsets, grid, shape, single = _flatten(rec)
+    ny, nx = shape
+    gauche, droit = grid.bounds(nx)
+    out = load_backend("cpp").render_splat(
+        np.ascontiguousarray(a, dtype=np.float64),
+        np.ascontiguousarray(pos, dtype=np.float64).reshape(-1, 2),
+        offsets,
+        ny * int(upsample),
+        nx * int(upsample),
+        gauche,
+        droit,
+        float(sigma_px) * grid.pitch,
+        int(n_threads),
+        float(radius_sigmas),
+    )
+    return out[0] if single else out
 
 
 def gaussian_image(
@@ -113,8 +212,9 @@ def measure_to_pixels(
 ) -> tuple[np.ndarray, np.ndarray]:
     """Convert measure positions (domain units) to pixel coordinates.
 
-    Uses the same ``(N-1)/range`` convention as the C++ forward model
-    (``pixel_scale_x/y``) and :func:`gaussian_image` (``np.linspace``). Pixel
+    Same convention as :meth:`sfw.Grid.to_pixels`, for callers holding an
+    ``extent`` rather than a :class:`sfw.Grid`: the ``(N-1)/range`` scale of the
+    C++ forward model (``pixel_scale_x/y``) and :func:`gaussian_image`. Pixel
     pitch is isotropic, so for a non-square frame the row (y) axis spans
     ``[extent[0], extent[0] + range_x * Ny / Nx]`` while the column (x) axis
     spans ``extent``. A naive ``y * Ny`` therefore squashes one axis on
@@ -182,10 +282,14 @@ def plot_overlay(
 
     if acquis is not None:
         acquis = np.asarray(acquis)
+        # The row axis keeps the column pitch, so a rectangular frame spans
+        # [extent[0], extent[0] + range_x * Ny / Nx] vertically.
+        ny, nx = acquis.shape[:2]
+        top = extent[0] + (extent[1] - extent[0]) * ny / nx
         im = ax.imshow(
             acquis,
             cmap="gray",
-            extent=(extent[0], extent[1], extent[0], extent[1]),
+            extent=(extent[0], extent[1], extent[0], top),
             origin="lower",
         )
         fig.colorbar(im, ax=ax)

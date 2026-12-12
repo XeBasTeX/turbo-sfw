@@ -1,15 +1,17 @@
-"""``sfw-reconstruct`` — batch SMLM reconstruction from a TIFF stack.
+"""``sfw-reconstruct``: batch SMLM reconstruction from a TIFF stack.
 
 Usage::
 
     sfw-reconstruct stack.tif --output out.npz
     sfw-reconstruct stack.tif --output out.npz --backend ceres --n-frames 100
 
+Each frame is background-subtracted before solving (see :mod:`sfw.pipeline`).
 Defaults to the C++ (cppoptlib) backend. The output ``.npz`` contains:
 
-    a         (M,)   amplitudes (concatenated over frames)
-    x         (M,2)  positions, in the grid units set by --origin/--pitch
-    frame_idx (M,)   per-spike source frame index
+    a         (M,)   amplitudes, in the units of the input stack
+    x         (M,2)  [y, x] positions, in the grid units set by --origin/--pitch
+    pixels    (M,2)  [row, col] positions in source pixels
+    frame_idx (M,)   index of the frame each detection comes from
 """
 
 from __future__ import annotations
@@ -21,9 +23,10 @@ from pathlib import Path
 
 import numpy as np
 
-from sfw.background import estimate_background
 from sfw.grid import Grid
-from sfw.psf import estimate_psf_sigma
+from sfw.pipeline import DEFAULT_LAMBDA_SCALE, reconstruct_stack
+from sfw.psf import GaussianPSF, PSFLike, estimate_psf_sigma
+from sfw.solver import DEFAULT_MAX_ITER
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -33,12 +36,19 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     p.add_argument("input", type=Path, help="Input TIFF stack (frames, H, W).")
     p.add_argument("--output", "-o", type=Path, required=True, help="Output .npz path.")
-    p.add_argument(
+    sigma = p.add_mutually_exclusive_group()
+    sigma.add_argument(
+        "--sigma-px",
+        type=float,
+        default=None,
+        help="PSF sigma in source pixels. If neither this nor --sigma is given, "
+        "it is estimated from the first 10 frames.",
+    )
+    sigma.add_argument(
         "--sigma",
         type=float,
         default=None,
-        help="PSF sigma in grid units. If omitted, estimated from the first 10 "
-        "frames via estimate_psf_sigma and converted with the grid pitch.",
+        help="PSF sigma in grid units (see --origin/--pitch).",
     )
     p.add_argument(
         "--origin",
@@ -59,15 +69,20 @@ def _build_parser() -> argparse.ArgumentParser:
     p.add_argument(
         "--lambda-scale",
         type=float,
-        default=1e-4,
-        help="Regularisation = lambda_scale * per-frame noise_std (default 1e-4).",
+        default=DEFAULT_LAMBDA_SCALE,
+        help="Regularisation = lambda_scale * per-frame noise_std "
+        f"(default {DEFAULT_LAMBDA_SCALE:g}). Raise it for fewer false detections, "
+        "lower it to catch dimmer molecules.",
     )
     p.add_argument(
-        "--max-spikes",
+        "--max-iter",
         type=int,
-        default=160,
-        help="Maximum spikes per frame (SFW outer iterations, default 160).",
+        default=None,
+        help="Cap on SFW iterations, and so on detections, per frame "
+        f"(default {DEFAULT_MAX_ITER}).",
     )
+    # Deprecated alias of --max-iter; hidden from --help.
+    p.add_argument("--max-spikes", type=int, default=None, help=argparse.SUPPRESS)
     p.add_argument(
         "--backend",
         choices=("cpp", "ceres"),
@@ -109,14 +124,6 @@ def _load_stack(path: Path) -> np.ndarray:
     return stack
 
 
-def _per_frame_reguls(frames: np.ndarray, lambda_scale: float) -> np.ndarray:
-    reguls = np.empty(len(frames), dtype=np.float64)
-    for i, frame in enumerate(frames):
-        bg = estimate_background(frame)
-        reguls[i] = lambda_scale * float(bg.noise_std)
-    return reguls
-
-
 def _resolve_grid(stack: np.ndarray, args: argparse.Namespace) -> Grid:
     """Build the Grid from --origin/--pitch, or the deprecated --gauche/--droit."""
     Nx = stack.shape[2]
@@ -135,41 +142,27 @@ def _resolve_grid(stack: np.ndarray, args: argparse.Namespace) -> Grid:
     return Grid(origin=args.origin, pitch=args.pitch)
 
 
-def _resolve_sigma(frames: np.ndarray, sigma_arg: float | None, grid: Grid) -> float:
-    if sigma_arg is not None:
-        return float(sigma_arg)
-    sigma_px = estimate_psf_sigma(list(frames[: min(10, len(frames))]))
+def _resolve_psf(frames: np.ndarray, args: argparse.Namespace) -> PSFLike:
+    """The PSF from --sigma-px / --sigma, or estimated from ``frames``."""
+    if args.sigma is not None:
+        return float(args.sigma)
+    if args.sigma_px is not None:
+        return GaussianPSF(args.sigma_px)
+    sigma_px = estimate_psf_sigma(frames[: min(10, len(frames))])
     if sigma_px is None:
         raise SystemExit(
-            "ERROR: could not estimate PSF sigma from data. Pass --sigma explicitly."
+            "ERROR: could not estimate PSF sigma from data. Pass --sigma-px explicitly."
         )
-    return grid.sigma_from_px(sigma_px, frames.shape[2])
+    return GaussianPSF(sigma_px)
 
 
-def _run_cpp(frames, reguls, *, backend, sigma, gauche, droit, max_spikes, n_threads):
-    if backend == "cpp":
-        from sfw import _cpp_sfw as ext
-    else:
-        from sfw import _cpp_sfw_ceres as ext
-    # order="C": astype defaults to order="K", which preserves an F-ordered
-    # stack; the extension would then have to copy it back to C order itself.
-    results = ext.run_sfw_batch(
-        frames.astype(np.float64, order="C"),
-        reguls.astype(np.float64, order="C"),
-        max_spikes,
-        gauche,
-        droit,
-        sigma,
-        n_threads=n_threads,
-    )
-    return [(np.asarray(r.a), np.asarray(r.x)) for r in results]
-
-
-def _frame_batches(stack: np.ndarray, batch_size: int, scale: float):
-    """Yield float32-normalised stack views in bounded frame batches."""
-    for start in range(0, len(stack), batch_size):
-        stop = min(start + batch_size, len(stack))
-        yield start, np.asarray(stack[start:stop], dtype=np.float32) / scale
+def _resolve_max_iter(args: argparse.Namespace) -> int:
+    if args.max_spikes is not None:
+        if args.max_iter is not None:
+            raise SystemExit("ERROR: --max-spikes is an alias of --max-iter; pass one.")
+        print("[!] --max-spikes is deprecated; use --max-iter", file=sys.stderr)
+        return args.max_spikes
+    return DEFAULT_MAX_ITER if args.max_iter is None else args.max_iter
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -182,73 +175,71 @@ def main(argv: list[str] | None = None) -> int:
     print(f"[+] Loading {args.input}")
     stack = _load_stack(args.input)
     if args.n_frames is not None:
+        if args.n_frames <= 0:
+            raise SystemExit("ERROR: --n-frames must be > 0.")
         stack = stack[: args.n_frames]
     if len(stack) == 0:
         raise SystemExit("ERROR: input contains no frames after --n-frames selection.")
     if args.batch_size <= 0:
         raise SystemExit("ERROR: --batch-size must be > 0.")
+    max_iter = _resolve_max_iter(args)
+    if max_iter <= 0:
+        raise SystemExit("ERROR: --max-iter must be > 0.")
+    if args.n_threads < 0:
+        raise SystemExit("ERROR: --n-threads must be >= 0.")
     scale = max(float(np.max(stack)), 1e-12)
     print(f"    {len(stack)} frames, {stack.shape[1]}x{stack.shape[2]}")
 
     grid = _resolve_grid(stack, args)
-    sigma_sample = np.asarray(stack[: min(10, len(stack))], dtype=np.float32) / scale
-    sigma = _resolve_sigma(sigma_sample, args.sigma, grid)
+    sample = np.asarray(stack[: min(10, len(stack))], dtype=np.float32) / scale
+    psf = _resolve_psf(sample, args)
     print(f"[+] Grid origin = {grid.origin:g}, pitch = {grid.pitch:g}")
-    print(f"[+] Sigma = {sigma:.4f} (grid units)")
+    if isinstance(psf, GaussianPSF):
+        print(f"[+] Sigma = {psf.sigma_px:.3f} px")
+    else:
+        print(f"[+] Sigma = {psf:.4g} (grid units)")
 
     print(
         f"[+] Reconstructing with backend = {args.backend} "
         f"in batches of {args.batch_size}"
     )
     t0 = time.time()
-    a_chunks: list[np.ndarray] = []
-    x_chunks: list[np.ndarray] = []
-    idx_chunks: list[np.ndarray] = []
-    regul_min = float("inf")
-    regul_max = float("-inf")
-    regul_sum = 0.0
-    regul_count = 0
-    for start, frames in _frame_batches(stack, args.batch_size, scale):
-        reguls = _per_frame_reguls(frames, args.lambda_scale)
-        regul_min = min(regul_min, float(reguls.min()))
-        regul_max = max(regul_max, float(reguls.max()))
-        regul_sum += float(reguls.sum())
-        regul_count += len(reguls)
-        per_frame = _run_cpp(
-            frames,
-            reguls,
-            backend=args.backend,
-            sigma=sigma,
-            **grid.as_kwargs(stack.shape[2]),
-            max_spikes=args.max_spikes,
-            n_threads=args.n_threads,
-        )
-        for i, (a, x) in enumerate(per_frame, start=start):
-            if a is None or len(a) == 0:
-                continue
-            a32 = a.astype(np.float32).reshape(-1)
-            x32 = x.astype(np.float32).reshape(-1, 2)
-            a_chunks.append(a32)
-            x_chunks.append(x32)
-            idx_chunks.append(np.full(len(a32), i, dtype=np.int32))
+    rec = reconstruct_stack(
+        stack,
+        psf,
+        grid=grid,
+        lambda_scale=args.lambda_scale,
+        max_iter=max_iter,
+        backend=args.backend,
+        n_threads=args.n_threads,
+        batch_size=args.batch_size,
+        scale=scale,
+    )
     elapsed = time.time() - t0
     print(
-        f"    lambda range: [{regul_min:.2e}, {regul_max:.2e}]"
-        f"  mean = {regul_sum / regul_count:.2e}"
+        f"    lambda range: [{rec.reguls.min():.2e}, {rec.reguls.max():.2e}]"
+        f"  mean = {rec.reguls.mean():.2e}"
     )
     print(f"[+] Reconstruction done in {elapsed:.1f} s")
-
-    if a_chunks:
-        a_out = np.concatenate(a_chunks)
-        x_out = np.concatenate(x_chunks)
-        idx_out = np.concatenate(idx_chunks)
-    else:
-        a_out = np.empty(0, dtype=np.float32)
-        x_out = np.empty((0, 2), dtype=np.float32)
-        idx_out = np.empty(0, dtype=np.int32)
+    print(f"    frames by stop reason: {dict(rec.stop_reasons)}")
+    capped = rec.stop_reasons["max_iter"]
+    if capped:
+        print(
+            f"[!] {capped}/{len(stack)} frames reached --max-iter, so that limit "
+            "rather than --lambda-scale decided their detections. Consider raising "
+            "either one.",
+            file=sys.stderr,
+        )
 
     args.output.parent.mkdir(parents=True, exist_ok=True)
-    np.savez(args.output, a=a_out, x=x_out, frame_idx=idx_out)
+    a_out = rec.a.astype(np.float32)
+    np.savez(
+        args.output,
+        a=a_out,
+        x=rec.positions.astype(np.float32),
+        pixels=rec.to_pixels().astype(np.float32),
+        frame_idx=rec.frame_idx,
+    )
     print(f"[+] Wrote {args.output}  ({len(a_out)} total spikes)")
     return 0
 

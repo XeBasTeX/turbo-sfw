@@ -1,19 +1,16 @@
-"""Astronomy helpers: FITS I/O and JWST-PSF handling for the SFW backends.
+"""Astronomy helpers: FITS I/O and JWST PSFs for the SFW solvers.
 
-This module ports the JWST clump-detection workflow (originally the
-``ops-astro`` torch ``offgrid`` notebooks) onto the packaged ``sfw`` backends.
+Ports the JWST clump-detection workflow (originally the ``ops-astro`` torch
+``offgrid`` notebooks) onto the packaged solvers. A JWST PSF can be used two
+ways:
 
-The SFW forward operator is **isotropic-Gaussian only** in every backend (see
-``cpp_sfw_common.hpp::build_psf``). Rather than refactor the C++ kernel for a
-non-Gaussian PSF (the larger effort tracked in ``JWST.md``), we bridge the real
-JWST PSF into the Gaussian model by fitting an **effective Gaussian σ**:
+- exactly, as a :class:`sfw.KernelPSF` stamp convolved by the forward model;
+- approximately, by an *effective Gaussian*: :func:`fit_gaussian_sigma`
+  collapses a stamp to one σ, and :func:`build_sigma_map` samples σ over the
+  detector so it can vary across the field.
 
-- :func:`jwst_psf_stpsf` / :func:`jwst_psf_from_fits` obtain the real PSF (the
-  ``stpsf`` PSF is field-of-view dependent — it varies with ``detector_position``).
-- :func:`fit_gaussian_sigma` collapses a PSF stamp to a single σ in pixels.
-- :func:`build_sigma_map` samples σ over a grid of detector positions and returns
-  a :class:`scipy.interpolate.RegularGridInterpolator` so σ can vary across the
-  field, and :func:`run_field_dependent` runs SFW patch-by-patch with the local σ.
+The ``stpsf`` PSF depends on the field position (``detector_position``), so
+:func:`run_field_dependent` solves patch by patch with the local PSF.
 
 ``stpsf`` and ``matplotlib`` are optional (the ``astro`` extra) and imported
 lazily; the FITS path needs only ``astropy`` (pulled in via ``photutils``).
@@ -21,17 +18,20 @@ lazily; the FITS path needs only ``astropy`` (pulled in via ``photutils``).
 
 from __future__ import annotations
 
+import math
 import os
+import warnings
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 
 import numpy as np
 
-from sfw.psf import _FWHM_TO_SIGMA
+from sfw.psf import GaussianPSF, KernelPSF, fit_gaussian_sigma
+from sfw.solver import Backend
 
-# Default location of the bundled stpsf reference data, relative to the repo
-# (../stpsf-data alongside turbo_sfw/). Used when STPSF_PATH is unset.
+# stpsf reference data in a development checkout (a stpsf-data/ directory next
+# to the repository). Only used when $STPSF_PATH is unset and it exists.
 _DEFAULT_STPSF_DATA = Path(__file__).resolve().parents[3] / "stpsf-data"
 
 
@@ -112,7 +112,7 @@ def jwst_psf_stpsf(
         import stpsf
     except ImportError as exc:  # pragma: no cover - exercised only without extra
         raise ImportError(
-            "jwst_psf_stpsf requires the `stpsf` package — install with "
+            "jwst_psf_stpsf requires the `stpsf` package; install it with "
             "`pip install og-smlm[astro]`."
         ) from exc
 
@@ -146,36 +146,15 @@ def jwst_psf_stpsf(
 # ── Effective Gaussian σ fit (bridge to the Gaussian-only backend) ───────────
 
 
-def fit_gaussian_sigma(psf_image: np.ndarray, *, fit_shape: int | None = None) -> float:
-    """Fit a circular Gaussian to a centred PSF stamp; return σ in stamp pixels.
-
-    Uses the same ``photutils`` path as :func:`sfw.psf.estimate_psf_sigma`
-    (``fit_fwhm`` with a ``CircularGaussianPRF``), centred on the PSF peak.
-    """
-    from photutils.psf import fit_fwhm
-
-    img = np.nan_to_num(np.asarray(psf_image, dtype=np.float64))
-    if img.ndim != 2:
-        raise ValueError("psf_image must be 2-D")
-
-    # Peak pixel as the fit centre (row, col) -> photutils xypos is (x=col, y=row).
-    ypos, xpos = (float(v) for v in np.unravel_index(int(np.argmax(img)), img.shape))
-
-    if fit_shape is None:
-        side = min(img.shape)
-        side = min(side, 21)
-        fit_shape = side if side % 2 == 1 else side - 1  # fit_shape must be odd
-
-    fwhm = fit_fwhm(img, xypos=[(xpos, ypos)], fwhm=3.0, fit_shape=fit_shape)
-    return float(np.atleast_1d(fwhm)[0]) * _FWHM_TO_SIGMA
-
-
 def sigma_px_to_norm(sigma_px: float, n_ech: int) -> float:
-    """Convert a σ in detector pixels to the normalised-domain σ the runner wants.
-
-    Mirrors ``SIGMA = sigma_px / N_ECH`` used by the SMLM example drivers
-    (``examples/smlm_real_data_*.py``).
-    """
+    """Deprecated: use ``sfw.Grid.unit(n_ech).sigma_from_px(sigma_px, n_ech)``,
+    or pass ``sfw.GaussianPSF(sigma_px)`` to the solver directly."""
+    warnings.warn(
+        "sigma_px_to_norm is deprecated; pass sfw.GaussianPSF(sigma_px) to the "
+        "solver, or use Grid.sigma_from_px.",
+        DeprecationWarning,
+        stacklevel=2,
+    )
     return float(sigma_px) / float(n_ech)
 
 
@@ -244,7 +223,7 @@ def build_sigma_map(
 
 @dataclass
 class FieldResult:
-    """Result of :func:`run_field_dependent` — positions in global image pixels."""
+    """Result of :func:`run_field_dependent`, with positions in full-image pixels."""
 
     a: np.ndarray  # (n,) amplitudes
     x: np.ndarray  # (n, 2) [row, col] in full-image pixel coordinates
@@ -274,7 +253,7 @@ def run_field_dependent(
     regul: float,
     n_patch: tuple[int, int] = (2, 2),
     overlap: int = 16,
-    backend: str = "cpp",
+    backend: Backend = "cpp",
     **runner_kwargs,
 ) -> FieldResult:
     """Run SFW patch-by-patch with a locally-appropriate PSF per patch.
@@ -282,8 +261,8 @@ def run_field_dependent(
     Realises field-dependent PSF handling: each patch is reconstructed with the
     PSF appropriate to its location, instead of one global PSF. Choose one of:
 
-    - ``sigma_px_fn`` — a Gaussian whose σ varies across the field, or
-    - ``psf_fn`` — the **true** (e.g. JWST) PSF kernel varying across the field
+    - ``sigma_px_fn``: a Gaussian whose σ varies across the field, or
+    - ``psf_fn``: the PSF stamp itself (e.g. from JWST) varying across the field
       (C++ backend only). The merge_dist scale hint is the kernel's fitted σ.
 
     Parameters
@@ -293,7 +272,7 @@ def run_field_dependent(
                   requires even patches; pad explicitly before calling when
                   needed so the edge-data policy remains caller-controlled.
     sigma_px_fn : callable ``(row_px, col_px) -> σ in image pixels``. NB: a bare
-                  :class:`SigmaMap` is **not** a valid ``sigma_px_fn`` — it is
+                  :class:`SigmaMap` is **not** a valid ``sigma_px_fn``: it is
                   keyed on *detector* coordinates and takes an array of points,
                   not two scalars. Wrap it to map image px → detector px, e.g.::
 
@@ -310,7 +289,8 @@ def run_field_dependent(
     overlap     : halo (px) added around each tile so atoms near a seam see full
                   context; detections in the halo are dropped to avoid duplicates.
     backend     : SFW backend passed to :func:`sfw.create_runner` (default cpp).
-    **runner_kwargs : forwarded to :func:`sfw.create_runner` (e.g. ``max_spikes``).
+    **runner_kwargs : forwarded to :func:`sfw.create_runner` (e.g. ``max_iter``,
+                  ``options``).
 
     Returns
     -------
@@ -371,31 +351,30 @@ def run_field_dependent(
                     kernel = prepare_psf_kernel(kernel, size=min(Nyp, Nxp))
                 sigma_px = fit_gaussian_sigma(kernel)  # merge_dist scale hint
             else:
-                assert sigma_px_fn is not None  # guaranteed by the XOR check above
+                assert sigma_px_fn is not None  # nosec B101  # guaranteed by the XOR check above
                 sigma_px = float(
                     np.asarray(sigma_px_fn(center_row, center_col)).reshape(())
                 )
             patch_sigmas.append(sigma_px)
 
-            kw = dict(runner_kwargs)
-            if kernel is not None:
-                kw["psf"] = kernel
-            # Pixel-unit domain: bounds [0, Nxp] make one grid unit one pixel,
-            # so sigma_px and the returned positions are already in pixels.
+            psf = (
+                KernelPSF(kernel, sigma_px=sigma_px)
+                if kernel is not None
+                else GaussianPSF(sigma_px)
+            )
+            # Pixel-unit domain: bounds [0, Nxp] make one grid unit ~one pixel.
             grid = Grid.from_bounds(0.0, float(Nxp), Nxp)
-            run = create_runner(grid, sigma_px, backend=backend, **kw)
+            run = create_runner(grid, psf, backend=backend, **runner_kwargs)
             res = run(patch, regul)
             if res.n_spikes == 0:
                 continue
 
-            # reshape: a single-spike result can come back flat as (2,).
-            x = np.asarray(res.x, dtype=np.float64).reshape(-1, 2)  # domain [0,Nxp]
-            a = np.asarray(res.a, dtype=np.float64).reshape(-1)
-            # Convert domain positions to exact patch-pixel indices (the solver's
-            # pixel_scale = (N-1)/range with range = Nxp), then offset to global
-            # pixels — so downstream models render atoms where they were fit.
-            row_g = r0 + x[:, 0] * (Nyp - 1) / Nyp
-            col_g = c0 + x[:, 1] * (Nxp - 1) / Nxp
+            # Patch pixels, offset to global pixels, so downstream models
+            # render atoms exactly where they were fit.
+            px = res.to_pixels()
+            a = res.a
+            row_g = r0 + px[:, 0]
+            col_g = c0 + px[:, 1]
             # Keep only detections whose centre lies in this patch's core region
             # (halo detections belong to a neighbour and would be double-counted).
             keep = (row_g >= cr0) & (row_g < cr1) & (col_g >= cc0) & (col_g < cc1)
@@ -433,73 +412,124 @@ def run_field_dependent(
 # ── numpy diagnostics (shared by the example scripts) ────────────────────────
 
 
-def _psf_freq(
-    Ny: int, Nx: int, gauche: float, droit: float, sigma: float
-) -> np.ndarray:
-    """rfft2 of the normalised periodic Gaussian PSF — matches C++ ``build_psf``."""
-    range_x = droit - gauche
-    range_y = range_x * Ny / Nx
-    ti = np.arange(Ny) / Ny
-    ti = np.where(ti > 0.5, ti - 1.0, ti) * range_y
-    tj = np.arange(Nx) / Nx
-    tj = np.where(tj > 0.5, tj - 1.0, tj) * range_x
-    TI, TJ = np.meshgrid(ti, tj, indexing="ij")
-    h = np.exp(-(TI**2 + TJ**2) / (2.0 * sigma**2))
-    h /= h.sum()
-    return np.fft.rfft2(h)
+def _fast_even_len(n: int) -> int:
+    """Smallest even 2,3,5-smooth length >= n (C++ ``fast_even_len``)."""
+    m = max(2, n + n % 2)
+    while True:
+        r = m
+        for p in (2, 3, 5):
+            while r % p == 0:
+                r //= p
+        if r == 1:
+            return m
+        m += 2
 
 
-def _scatter(a, x, Ny, Nx, gauche, droit) -> np.ndarray:
-    """Bilinear scatter of atoms ``(a, x)`` onto the pixel grid (matches phi_fwd)."""
-    a = np.asarray(a, dtype=np.float64).reshape(-1)
-    x = np.asarray(x, dtype=np.float64).reshape(-1, 2)
-    sp = np.zeros((Ny, Nx), dtype=np.float64)
-    if a.size:
-        range_x = droit - gauche
-        range_y = range_x * Ny / Nx
-        sc_y = (Ny - 1) / range_y
-        sc_x = (Nx - 1) / range_x
-        for ak, (yp, xp) in zip(a, x, strict=True):
-            pi = (yp - gauche) * sc_y
-            pj = (xp - gauche) * sc_x
-            i0 = int(np.clip(int(pi), 0, Ny - 2))
-            j0 = int(np.clip(int(pj), 0, Nx - 2))
+class _PaddedGrid:
+    """The frame inside a zero border, as the C++ forward model lays it out.
+
+    The convolution is linear: computed circularly on the padded grid and
+    cropped to the frame, with a border wide enough that no PSF tail wraps
+    into it. Atoms may sit up to ``margin`` pixels outside the frame.
+    """
+
+    def __init__(
+        self, Ny: int, Nx: int, reach: tuple[int, int], margin: tuple[int, int]
+    ):
+        self.Ny, self.Nx = Ny, Nx
+        self.margin = margin
+        self.pad = (max(reach[0], margin[0] + 1), max(reach[1], margin[1] + 1))
+        self.shape = (
+            _fast_even_len(Ny + 2 * self.pad[0]),
+            _fast_even_len(Nx + 2 * self.pad[1]),
+        )
+
+    @classmethod
+    def for_gaussian(cls, Ny: int, Nx: int, sigma_px: float) -> _PaddedGrid:
+        reach = max(1, math.ceil(4.0 * sigma_px))
+        margin = min(max(1, math.ceil(2.0 * sigma_px)), reach)
+        return cls(Ny, Nx, (reach, reach), (margin, margin))
+
+    @classmethod
+    def for_kernel(cls, Ny: int, Nx: int, kernel_shape: tuple[int, ...]) -> _PaddedGrid:
+        reach = (max(1, kernel_shape[0] // 2), max(1, kernel_shape[1] // 2))
+        return cls(Ny, Nx, reach, reach)
+
+    def gaussian_freq(self, step: float, sigma: float) -> np.ndarray:
+        """rfft2 of the Gaussian stamp truncated at 4σ (C++ ``gaussian_stamp``)."""
+        reach = max(1, math.ceil(4.0 * sigma / step))
+        t = (np.arange(2 * reach + 1) - reach) * step
+        h = np.exp(-(t[:, None] ** 2 + t[None, :] ** 2) / (2.0 * sigma**2))
+        return self.kernel_freq(h)
+
+    def kernel_freq(self, kernel: np.ndarray) -> np.ndarray:
+        """rfft2 of a PSF stamp centred on pixel (0, 0) (C++ ``build_psf_from_kernel``)."""
+        kernel = np.asarray(kernel, dtype=np.float64)
+        if kernel.ndim != 2 or kernel.size == 0:
+            raise ValueError("PSF kernel must be a non-empty 2-D array")
+        total = kernel.sum()
+        if not total > 0:
+            raise ValueError("PSF kernel sums to zero")
+        kh, kw = kernel.shape
+        h = np.zeros(self.shape, dtype=np.float64)
+        rows = (np.arange(kh) - kh // 2) % self.shape[0]
+        cols = (np.arange(kw) - kw // 2) % self.shape[1]
+        np.add.at(h, np.ix_(rows, cols), kernel)
+        return np.fft.rfft2(h / total)
+
+    def scatter(self, a, px) -> np.ndarray:
+        """Bilinear scatter of atoms at frame-pixel ``px`` (row, col)."""
+        a = np.asarray(a, dtype=np.float64).reshape(-1)
+        px = np.asarray(px, dtype=np.float64).reshape(-1, 2)
+        py_, px_ = self.shape
+        sp = np.zeros(self.shape, dtype=np.float64)
+        for ak, (pi, pj) in zip(a, px + np.array(self.pad), strict=True):
+            i0 = int(np.clip(int(pi), 0, py_ - 2))
+            j0 = int(np.clip(int(pj), 0, px_ - 2))
             di = float(np.clip(pi - i0, 0.0, 1.0))
             dj = float(np.clip(pj - j0, 0.0, 1.0))
             sp[i0, j0] += ak * (1 - di) * (1 - dj)
             sp[i0 + 1, j0] += ak * di * (1 - dj)
             sp[i0, j0 + 1] += ak * (1 - di) * dj
             sp[i0 + 1, j0 + 1] += ak * di * dj
-    return sp
+        return sp
+
+    def embed(self, frame: np.ndarray) -> np.ndarray:
+        out = np.zeros(self.shape, dtype=np.float64)
+        out[
+            self.pad[0] : self.pad[0] + self.Ny, self.pad[1] : self.pad[1] + self.Nx
+        ] = frame
+        return out
+
+    def convolve(
+        self, img: np.ndarray, h_f: np.ndarray, *, adjoint: bool = False
+    ) -> np.ndarray:
+        """Convolve (or correlate) a padded image, cropped back to the frame."""
+        k = np.conj(h_f) if adjoint else h_f
+        out = np.fft.irfft2(k * np.fft.rfft2(img), s=self.shape)
+        return out[
+            self.pad[0] : self.pad[0] + self.Ny, self.pad[1] : self.pad[1] + self.Nx
+        ]
 
 
-def _scatter_px(a, x_px, Ny, Nx) -> np.ndarray:
-    """Bilinear scatter at **pixel** coordinates (row, col), domain-free.
-
-    Unlike :func:`_scatter`, positions are exact pixel indices (unit pixel
-    scale on both axes), so it composes with a pixel-stepped PSF freq for the
-    field-dependent models where atoms are stored in global pixel coordinates.
-    """
-    a = np.asarray(a, dtype=np.float64).reshape(-1)
-    x = np.asarray(x_px, dtype=np.float64).reshape(-1, 2)
-    sp = np.zeros((Ny, Nx), dtype=np.float64)
-    for ak, (pi, pj) in zip(a, x, strict=True):
-        i0 = int(np.clip(int(pi), 0, Ny - 2))
-        j0 = int(np.clip(int(pj), 0, Nx - 2))
-        di = float(np.clip(pi - i0, 0.0, 1.0))
-        dj = float(np.clip(pj - j0, 0.0, 1.0))
-        sp[i0, j0] += ak * (1 - di) * (1 - dj)
-        sp[i0 + 1, j0] += ak * di * (1 - dj)
-        sp[i0, j0 + 1] += ak * (1 - di) * dj
-        sp[i0 + 1, j0 + 1] += ak * di * dj
-    return sp
+def _domain_pixels(x, Ny: int, Nx: int, gauche: float, droit: float) -> np.ndarray:
+    """Physical ``[y, x]`` positions to frame-pixel ``[row, col]``."""
+    x = np.asarray(x, dtype=np.float64).reshape(-1, 2)
+    range_x = droit - gauche
+    range_y = range_x * Ny / Nx
+    return np.column_stack(
+        (
+            (x[:, 0] - gauche) * (Ny - 1) / range_y,
+            (x[:, 1] - gauche) * (Nx - 1) / range_x,
+        )
+    )
 
 
 def _domain(grid, Nx: int, gauche: float, droit: float) -> tuple[float, float]:
     """Resolve the (gauche, droit) pair from an optional :class:`sfw.Grid`.
 
-    These low-level mirrors keep the explicit scalars — ``Nx`` is right there in
-    the signature, so the pair is unambiguous here — and accept ``grid=`` so a
+    These low-level mirrors keep the explicit scalars, which are unambiguous
+    next to ``Nx`` in the signature, and also accept ``grid=`` so a
     ``Grid`` built for the solver can drive them without manual conversion.
     """
     if grid is None:
@@ -520,38 +550,17 @@ def gaussian_forward(
 ) -> np.ndarray:
     """Numpy reimplementation of the backend forward operator Φ(a, x).
 
-    Bilinear scatter onto the pixel grid + FFT convolution with the normalised
-    Gaussian PSF (matches ``phi_fwd`` in ``cpp_sfw_common.hpp``). Used by the
-    examples to compute residuals and dual certificates.
+    Bilinear scatter + linear convolution with the normalised Gaussian PSF
+    (matches ``ForwardModel::phi_fwd`` in ``_cpp/forward_model.hpp``). Used by
+    the examples to compute residuals and dual certificates.
 
     Pass either ``grid`` (a :class:`sfw.Grid`) or the ``gauche``/``droit`` pair.
     """
     gauche, droit = _domain(grid, Nx, gauche, droit)
-    sp = _scatter(a, x, Ny, Nx, gauche, droit)
-    h_f = _psf_freq(Ny, Nx, gauche, droit, sigma)
-    return np.fft.irfft2(h_f * np.fft.rfft2(sp), s=(Ny, Nx))
-
-
-def _kernel_freq(Ny: int, Nx: int, kernel: np.ndarray) -> np.ndarray:
-    """rfft2 of an arbitrary PSF stamp embedded centred-at-origin, sum-normalised.
-
-    Matches the C++ ``build_psf_from_kernel`` (FFT-shift wrap-around convention),
-    so :func:`psf_forward` reproduces the C++ custom-PSF forward operator.
-    """
-    kernel = np.asarray(kernel, dtype=np.float64)
-    kh, kw = kernel.shape
-    if kh > Ny or kw > Nx:
-        raise ValueError("PSF kernel is larger than the frame (kh<=Ny, kw<=Nx)")
-    h = np.zeros((Ny, Nx), dtype=np.float64)
-    cy, cx = kh // 2, kw // 2
-    rows = (np.arange(kh) - cy) % Ny
-    cols = (np.arange(kw) - cx) % Nx
-    h[np.ix_(rows, cols)] = kernel
-    total = h.sum()
-    if not total > 0:
-        raise ValueError("PSF kernel sums to zero")
-    h /= total
-    return np.fft.rfft2(h)
+    step = (droit - gauche) / Nx  # PSF sample spacing
+    pg = _PaddedGrid.for_gaussian(Ny, Nx, sigma / step)
+    sp = pg.scatter(a, _domain_pixels(x, Ny, Nx, gauche, droit))
+    return pg.convolve(sp, pg.gaussian_freq(step, sigma))
 
 
 def psf_forward(
@@ -568,15 +577,15 @@ def psf_forward(
     """Forward operator Φ(a, x) convolving with an arbitrary PSF ``kernel``.
 
     Non-Gaussian analogue of :func:`gaussian_forward`; matches the C++ custom-PSF
-    path (`psf=` in :func:`sfw.create_runner`). Use it to synthesise data with a
+    path (:class:`sfw.KernelPSF`). Use it to synthesise data with a
     real JWST PSF and to compute residuals of a custom-PSF reconstruction.
 
     Pass either ``grid`` (a :class:`sfw.Grid`) or the ``gauche``/``droit`` pair.
     """
     gauche, droit = _domain(grid, Nx, gauche, droit)
-    sp = _scatter(a, x, Ny, Nx, gauche, droit)
-    h_f = _kernel_freq(Ny, Nx, kernel)
-    return np.fft.irfft2(h_f * np.fft.rfft2(sp), s=(Ny, Nx))
+    pg = _PaddedGrid.for_kernel(Ny, Nx, np.shape(kernel))
+    sp = pg.scatter(a, _domain_pixels(x, Ny, Nx, gauche, droit))
+    return pg.convolve(sp, pg.kernel_freq(kernel))
 
 
 def prepare_psf_kernel(psf: np.ndarray, size: int | None = None) -> np.ndarray:
@@ -615,18 +624,17 @@ def field_model(fr: FieldResult, Ny: int, Nx: int) -> np.ndarray:
     if fr.patch_kernels:
         raise ValueError(
             "field_model is for a Gaussian-σ result; this FieldResult carries "
-            "per-patch PSF kernels — use field_model_psf instead."
+            "per-patch PSF kernels; use field_model_psf instead."
         )
     model = np.zeros((Ny, Nx), dtype=np.float64)
     if fr.n_spikes == 0:
         return model
     for s in np.unique(fr.sigma_px):
         mask = fr.sigma_px == s
-        # range_x = Nx makes _psf_freq pixel-stepped, so σ is in pixels and the
-        # positions (pixels) compose with _scatter_px without a domain rescale.
-        h_f = _psf_freq(Ny, Nx, 0.0, float(Nx), float(s))
-        sp = _scatter_px(fr.a[mask], fr.x[mask], Ny, Nx)
-        model += np.fft.irfft2(h_f * np.fft.rfft2(sp), s=(Ny, Nx))
+        # Pixel-stepped PSF: sigma and the atom positions are both in pixels.
+        pg = _PaddedGrid.for_gaussian(Ny, Nx, float(s))
+        sp = pg.scatter(fr.a[mask], fr.x[mask])
+        model += pg.convolve(sp, pg.gaussian_freq(1.0, float(s)))
     return model
 
 
@@ -647,9 +655,9 @@ def field_model_psf(fr: FieldResult, Ny: int, Nx: int) -> np.ndarray:
     for k, kernel in enumerate(fr.patch_kernels):
         mask = fr.patch_index == k
         if np.any(mask):
-            h_f = _kernel_freq(Ny, Nx, kernel)
-            sp = _scatter_px(fr.a[mask], fr.x[mask], Ny, Nx)
-            model += np.fft.irfft2(h_f * np.fft.rfft2(sp), s=(Ny, Nx))
+            pg = _PaddedGrid.for_kernel(Ny, Nx, np.shape(kernel))
+            sp = pg.scatter(fr.a[mask], fr.x[mask])
+            model += pg.convolve(sp, pg.kernel_freq(kernel))
     return model
 
 
@@ -670,13 +678,13 @@ def dual_certificate(
     the data residual correlated with the PSF and scaled by λ. Its argmax is the
     next candidate Dirac, and ``max|η| ≤ 1`` at convergence (no atom improves the
     objective). It is *not* the support-pinned KKT certificate that equals ±1 on
-    the active support — at the exact solution the residual is ≈0, so η ≈ 0.
+    the active support: at the exact solution the residual is ≈0, so η ≈ 0.
     """
     acquis = np.asarray(acquis, dtype=np.float64)
     Ny, Nx = acquis.shape
     gauche, droit = _domain(grid, Nx, gauche, droit)
     model = gaussian_forward(a, x, Ny, Nx, gauche=gauche, droit=droit, sigma=sigma)
-    residual = acquis - model
-    h_f = _psf_freq(Ny, Nx, gauche, droit, sigma)
-    eta = np.fft.irfft2(h_f * np.fft.rfft2(residual), s=(Ny, Nx)) / regul
-    return eta
+    step = (droit - gauche) / Nx
+    pg = _PaddedGrid.for_gaussian(Ny, Nx, sigma / step)
+    residual = pg.embed(acquis - model)
+    return pg.convolve(residual, pg.gaussian_freq(step, sigma), adjoint=True) / regul

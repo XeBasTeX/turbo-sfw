@@ -46,6 +46,7 @@ endif()
 # ---------------------------------------------------------------------------
 # FFTW3 — optional (cppoptlib and Ceres backends both fall back to kissfft).
 # ---------------------------------------------------------------------------
+option(SFW_WITH_FFTW "Use FFTW3 when available (OFF forces the kissfft fallback)" ON)
 find_path(FFTW3_INCLUDE_DIR fftw3.h
     HINTS /opt/homebrew/opt/fftw/include /usr/local/include /usr/include)
 find_library(FFTW3_DOUBLE_LIB NAMES fftw3
@@ -54,11 +55,11 @@ find_library(FFTW3_FLOAT_LIB NAMES fftw3f
     HINTS /opt/homebrew/opt/fftw/lib /usr/local/lib /usr/lib)
 
 set(HAVE_FFTW3 FALSE)
-if(FFTW3_INCLUDE_DIR AND FFTW3_DOUBLE_LIB)
+if(SFW_WITH_FFTW AND FFTW3_INCLUDE_DIR AND FFTW3_DOUBLE_LIB AND FFTW3_FLOAT_LIB)
     set(HAVE_FFTW3 TRUE)
     message(STATUS "FFTW3 found: ${FFTW3_INCLUDE_DIR}")
 else()
-    message(STATUS "FFTW3 not found — using Eigen/kissfft fallback")
+    message(STATUS "FFTW3 disabled or not found — using Eigen/kissfft fallback")
 endif()
 
 # ---------------------------------------------------------------------------
@@ -66,7 +67,7 @@ endif()
 #
 # Fast-math subset: -ffp-contract=fast + flush errno/signed-zeros/trapping
 # stay safe; full -ffast-math (-fassociative-math, FZ/DAZ flags) breaks the
-# SFW L1 subgradient at a=0. Mirror build_cpp_sfw.sh:96-104 exactly.
+# SFW L1 subgradient at a=0.
 # ---------------------------------------------------------------------------
 set(SFW_FASTMATH_FLAGS
     -fno-math-errno

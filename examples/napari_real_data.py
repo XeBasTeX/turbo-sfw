@@ -1,6 +1,6 @@
 """Open napari with the EPFL SMLM real-data stack and the SFW widget docked.
 
-Adjust the parameters in the widget panel (sigma, lambda scale, max spikes,
+Adjust the parameters in the widget panel (PSF σ, sparsity, max iterations,
 n_frames) then click "Reconstruct" — two Image layers (a per-frame
 super-resolved stack and a sum projection) will be added over the stack.
 """

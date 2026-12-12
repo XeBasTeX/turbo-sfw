@@ -58,7 +58,7 @@ def _greedy_match(rec_x, gt_x, Nx, tol_px=2.0):
     return rmse, len(errs)
 
 
-def synthetic(kernel, *, N=128, K=30, noise=0.01, regul=1e-3, max_spikes=80, seed=0):
+def synthetic(kernel, *, N=128, K=30, noise=0.01, regul=1e-3, max_iter=80, seed=0):
     rng = np.random.default_rng(seed)
     # Well-spread positions away from the border.
     gt = rng.uniform(0.1, 0.9, size=(K, 2))
@@ -67,11 +67,9 @@ def synthetic(kernel, *, N=128, K=30, noise=0.01, regul=1e-3, max_spikes=80, see
     img = img + noise * img.max() * rng.standard_normal((N, N))
 
     sigma = astro.fit_gaussian_sigma(kernel) / N
-    run_g = sfw.create_runner(
-        N, N, 0.0, 1.0, sigma, backend="cpp", max_spikes=max_spikes
-    )
+    run_g = sfw.create_runner(sfw.Grid.unit(N), sigma, backend="cpp", max_iter=max_iter)
     run_k = sfw.create_runner(
-        N, N, 0.0, 1.0, sigma, backend="cpp", max_spikes=max_spikes, psf=kernel
+        sfw.Grid.unit(N), sfw.KernelPSF(kernel, sigma_px=sigma * N), max_iter=max_iter
     )
     rg, rk = run_g(img, regul), run_k(img, regul)
 
@@ -80,19 +78,15 @@ def synthetic(kernel, *, N=128, K=30, noise=0.01, regul=1e-3, max_spikes=80, see
         (
             "gaussian",
             rg,
-            lambda r: astro.gaussian_forward(
-                r.a, np.asarray(r.x).reshape(-1, 2), N, N, sigma=sigma
-            ),
+            lambda r: astro.gaussian_forward(r.a, r.positions, N, N, sigma=sigma),
         ),
         (
             "true_psf",
             rk,
-            lambda r: astro.psf_forward(
-                r.a, np.asarray(r.x).reshape(-1, 2), N, N, kernel
-            ),
+            lambda r: astro.psf_forward(r.a, r.positions, N, N, kernel),
         ),
     ):
-        x = np.asarray(res.x).reshape(-1, 2)
+        x = res.positions
         rmse, n_match = _greedy_match(x, gt, N)
         out[name] = {
             "n": res.n_spikes,
@@ -104,24 +98,20 @@ def synthetic(kernel, *, N=128, K=30, noise=0.01, regul=1e-3, max_spikes=80, see
     return out, K
 
 
-def real(image, kernel, *, regul=8e-2, max_spikes=200):
+def real(image, kernel, *, regul=8e-2, max_iter=200):
     img = astro.load_fits_image(image, normalize=True)
     Ny, Nx = _even(img.shape[0]), _even(img.shape[1])
     img = img[:Ny, :Nx]
     sigma = astro.fit_gaussian_sigma(kernel) / Nx
     run_g = sfw.create_runner(
-        Ny, Nx, 0.0, 1.0, sigma, backend="cpp", max_spikes=max_spikes
+        sfw.Grid.unit(Nx), sigma, backend="cpp", max_iter=max_iter
     )
     run_k = sfw.create_runner(
-        Ny, Nx, 0.0, 1.0, sigma, backend="cpp", max_spikes=max_spikes, psf=kernel
+        sfw.Grid.unit(Nx), sfw.KernelPSF(kernel, sigma_px=sigma * Nx), max_iter=max_iter
     )
     rg, rk = run_g(img, regul), run_k(img, regul)
-    resid_g = img - astro.gaussian_forward(
-        rg.a, np.asarray(rg.x).reshape(-1, 2), Ny, Nx, sigma=sigma
-    )
-    resid_k = img - astro.psf_forward(
-        rk.a, np.asarray(rk.x).reshape(-1, 2), Ny, Nx, kernel
-    )
+    resid_g = img - astro.gaussian_forward(rg.a, rg.positions, Ny, Nx, sigma=sigma)
+    resid_k = img - astro.psf_forward(rk.a, rk.positions, Ny, Nx, kernel)
     return img, (rg, resid_g), (rk, resid_k)
 
 
@@ -185,10 +175,10 @@ def main() -> None:
     axes[0].imshow(kernel, cmap="hot", origin="lower")
     axes[0].set_title(f"JWST PSF kernel ({src})")
     sfw.render.plot_overlay(
-        rg.a, rg.x, img, ax=axes[1], title=f"Gaussian-σ ({rg.n_spikes})"
+        rg.a, rg.positions, img, ax=axes[1], title=f"Gaussian-σ ({rg.n_spikes})"
     )
     sfw.render.plot_overlay(
-        rk.a, rk.x, img, ax=axes[2], title=f"true PSF ({rk.n_spikes})"
+        rk.a, rk.positions, img, ax=axes[2], title=f"true PSF ({rk.n_spikes})"
     )
     fig.tight_layout()
     args.out.parent.mkdir(parents=True, exist_ok=True)

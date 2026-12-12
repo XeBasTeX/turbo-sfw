@@ -1,23 +1,87 @@
-"""Type stubs for the pybind11 C++ SFW extension (cppoptlib backend).
+"""Type stubs for the cppoptlib backend extension (built from _cpp/cpp_sfw.cpp).
 
-The .so module is built from cpp_sfw.cpp; ty cannot resolve it without stubs.
-Argument types are permissive (``Any``) to mirror pybind11's automatic
-``SupportsInt | SupportsIndex`` / ``numpy.typing.ArrayLike`` coercion — pybind
-validates at call time, the stub just unblocks ty for downstream code.
+Private: use sfw.create_runner. Backend options (``**options``):
+``line_search`` ("MORE_THUENTE" | "HAGER_ZHANG"); ``lbfgs_memory`` must be 10.
 """
 
 from typing import Any
 
+import numpy as np
+
 class SFWResult:
+    """Raw backend result; the public API wraps it in sfw.Reconstruction."""
+
     a: list[float]
-    x: list[float]  # flattened (n_spikes * 2,) row-major
+    x: list[float]  # flattened (n_spikes * 2,) [y0, x0, y1, x1, ...]
     n_spikes: int
     energy: list[float]
     max_eta: float
     runtime: float
+    stop_reason: str  # "certificate", "stalled" or "max_iter"
 
-def run_sfw(*args: Any, **kwargs: Any) -> SFWResult: ...
-def run_sfw_batch(*args: Any, **kwargs: Any) -> list[SFWResult]: ...
-def optimize_amplitudes(*args: Any, **kwargs: Any) -> tuple[Any, float]: ...
-def render(*args: Any, **kwargs: Any) -> Any: ...
-def render_splat_batch(*args: Any, **kwargs: Any) -> Any: ...
+fft_backend: str
+
+def run_sfw(
+    acquis: Any,
+    regul: float,
+    n_iter: int = 10,
+    gauche: float = 0.0,
+    droit: float = 1.0,
+    sigma: float = 0.02,
+    lbfgs_maxiter: int = 50,
+    tol: float = ...,
+    merge_dist: float = -1.0,
+    dtype: str = "float64",
+    psf: Any = None,
+    **options: Any,
+) -> SFWResult: ...
+def run_sfw_batch(
+    batch: Any,
+    reguls: Any,
+    n_iter: int = 10,
+    gauche: float = 0.0,
+    droit: float = 1.0,
+    sigma: float = 0.02,
+    lbfgs_maxiter: int = 50,
+    tol: float = ...,
+    merge_dist: float = -1.0,
+    n_threads: int = 0,
+    psf: Any = None,
+    **options: Any,
+) -> list[SFWResult]: ...
+def optimize_amplitudes(
+    acquis: Any,
+    x: Any,
+    regul: float,
+    a0: Any = None,
+    gauche: float = 0.0,
+    droit: float = 1.0,
+    sigma: float = 0.02,
+    lbfgs_maxiter: int = 50,
+    dtype: str = "float64",
+    nonneg: bool = False,
+    psf: Any = None,
+    **options: Any,
+) -> tuple[np.ndarray, float]: ...
+def render_splat(
+    a: Any,
+    x: Any,
+    offsets: Any,
+    N_out_y: int,
+    N_out_x: int,
+    gauche: float = 0.0,
+    droit: float = 1.0,
+    sigma: float = 0.005,
+    n_threads: int = 0,
+    radius_sigmas: float = 4.0,
+) -> np.ndarray: ...
+def render(
+    a: Any,
+    x: Any,
+    N_out_y: int,
+    N_out_x: int,
+    gauche: float = 0.0,
+    droit: float = 1.0,
+    sigma: float = 0.005,
+    dtype: str = "float64",
+) -> np.ndarray: ...
