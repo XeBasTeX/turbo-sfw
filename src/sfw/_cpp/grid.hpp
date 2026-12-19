@@ -1,4 +1,4 @@
-// Physical-to-pixel coordinate geometry and bilinear interpolation helpers.
+// Physical-to-pixel coordinate geometry.
 //
 // Frames are (ny, nx) row-major with isotropic pixel pitch: the column (x)
 // axis spans [gauche, droit] and the row (y) axis spans
@@ -11,6 +11,7 @@
 #include <algorithm>
 #include <cmath>
 #include <concepts>
+#include <cstddef>
 #include <stdexcept>
 #include <utility>
 
@@ -74,16 +75,10 @@ struct GridSpec {
     return {uy * static_cast<double>(ny - 1), ux * static_cast<double>(nx - 1)};
   }
 
-  // Peak-detection pixel (ri, ci) -> physical candidate position.
-  // Uses ri/ny (not ri/(ny-1)) to match the reference sfw4blasso / JAX grid.
+  // Continuous pixel (pi, pj) -> physical (y, x); inverse of phys_to_pixel.
   [[nodiscard]] std::pair<double, double>
-  peak_pixel_to_phys(Eigen::Index ri, Eigen::Index ci) const noexcept {
-    return {
-        gauche +
-            ((static_cast<double>(ri) / static_cast<double>(ny)) * range_y()),
-        gauche +
-            ((static_cast<double>(ci) / static_cast<double>(nx)) * range_x()),
-    };
+  pixel_to_phys(double pi, double pj) const noexcept {
+    return {gauche + (pi / pixel_scale_y()), gauche + (pj / pixel_scale_x())};
   }
 
   // Whether physical (y, x) lies in the frame extended by `margin` pixels.
@@ -108,90 +103,28 @@ struct GridSpec {
     return {-m, 1.0 + m};
   }
 
-  void validate_even() const {
-    if (ny < 2 || nx < 2 || ny % 2 != 0 || nx % 2 != 0) {
-      throw std::invalid_argument("Ny and Nx must be even and at least 2");
-    }
+  void validate_bounds() const {
     if (!std::isfinite(gauche) || !std::isfinite(droit) || !(droit > gauche)) {
       throw std::invalid_argument(
           "droit must be finite and greater than gauche");
     }
   }
 
+  // A solver frame: the FFT model needs even sides.
+  void validate_even() const {
+    if (ny < 2 || nx < 2 || ny % 2 != 0 || nx % 2 != 0) {
+      throw std::invalid_argument("Ny and Nx must be even and at least 2");
+    }
+    validate_bounds();
+  }
+
+  // A render target: any positive size.
   void validate_positive() const {
     if (ny <= 0 || nx <= 0) {
       throw std::invalid_argument("N_out_y and N_out_x must be > 0");
     }
-    if (!std::isfinite(gauche) || !std::isfinite(droit) || !(droit > gauche)) {
-      throw std::invalid_argument("droit must be > gauche");
-    }
+    validate_bounds();
   }
 };
-
-// ── Bilinear interpolation indices and sampling ─────────────────────────────
-
-struct BilerpIdx {
-  int i0;
-  int j0;
-  double di;
-  double dj;
-};
-
-[[nodiscard]] inline BilerpIdx bilerp_idx(double pi, double pj, int ny,
-                                          int nx) noexcept {
-  const int i0 = std::clamp(static_cast<int>(pi), 0, ny - 2);
-  const int j0 = std::clamp(static_cast<int>(pj), 0, nx - 2);
-  const double di = std::clamp(pi - static_cast<double>(i0), 0.0, 1.0);
-  const double dj = std::clamp(pj - static_cast<double>(j0), 0.0, 1.0);
-  return {.i0 = i0, .j0 = j0, .di = di, .dj = dj};
-}
-
-template <std::floating_point T> struct BilerpSample {
-  T val;
-  T d_pi;
-  T d_pj;
-};
-
-// Sample a row-major buffer `p` of shape (ny, nx) and its pixel-coord partials.
-template <std::floating_point T>
-[[nodiscard]] inline BilerpSample<T> bilerp(const T *p, double pi, double pj,
-                                            int ny, int nx) noexcept {
-  const auto idx = bilerp_idx(pi, pj, ny, nx);
-  const auto row0 = static_cast<size_t>(idx.i0) * static_cast<size_t>(nx);
-  const auto row1 = row0 + static_cast<size_t>(nx);
-  const auto col0 = static_cast<size_t>(idx.j0);
-
-  const double p00 = static_cast<double>(p[row0 + col0]);
-  const double p01 = static_cast<double>(p[row0 + col0 + 1]);
-  const double p10 = static_cast<double>(p[row1 + col0]);
-  const double p11 = static_cast<double>(p[row1 + col0 + 1]);
-
-  const double omi = 1.0 - idx.di;
-  const double omj = 1.0 - idx.dj;
-
-  // Outside [0, n-1] the sample is clamped to the edge, so the value is
-  // constant along that axis: its derivative must be 0 to stay consistent
-  // with the value (otherwise L-BFGS keeps pushing atoms off the grid).
-  const double in_i =
-      (pi >= 0.0 && pi <= static_cast<double>(ny - 1)) ? 1.0 : 0.0;
-  const double in_j =
-      (pj >= 0.0 && pj <= static_cast<double>(nx - 1)) ? 1.0 : 0.0;
-
-  return {
-      .val = static_cast<T>((p00 * omi * omj) + (p10 * idx.di * omj) +
-                            (p01 * omi * idx.dj) + (p11 * idx.di * idx.dj)),
-      .d_pi =
-          static_cast<T>(in_i * (((p10 - p00) * omj) + ((p11 - p01) * idx.dj))),
-      .d_pj =
-          static_cast<T>(in_j * (((p01 - p00) * omi) + ((p11 - p10) * idx.di))),
-  };
-}
-
-template <std::floating_point T>
-[[nodiscard]] inline BilerpSample<T> bilerp(const Mat<T> &p, double pi,
-                                            double pj) noexcept {
-  return bilerp(p.data(), pi, pj, static_cast<int>(p.rows()),
-                static_cast<int>(p.cols()));
-}
 
 } // namespace sfw

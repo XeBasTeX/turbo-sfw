@@ -1,13 +1,17 @@
 """Rendering of reconstructions.
 
-- :func:`splat`, the main entry point, renders a :class:`sfw.Reconstruction`,
-  a :class:`sfw.StackReconstruction` or a list of reconstructions as
-  super-resolved images (C++, parallel over frames).
+Every function takes a :class:`sfw.Reconstruction`, a
+:class:`sfw.StackReconstruction` or a list of reconstructions of one stack; the
+grid and frame shape come from it, and widths are in source pixels.
+
+- :func:`splat`, the main entry point, renders super-resolved images (C++,
+  parallel over frames, one image per frame).
 - :func:`upsampled_pixel_size`: size of a rendered pixel in source pixels, to
   place a render over its source image (e.g. a napari layer ``scale``).
-- :func:`gaussian_image`: a pure-NumPy single-image renderer with full-plane
-  mass normalisation (border atoms keep only their in-frame flux), suited to
-  quantitative exports with arbitrary ``extent``.
+- :func:`gaussian_image`: a pure-NumPy renderer of every atom on one image,
+  with full-plane mass normalisation (border atoms keep only their in-frame
+  flux), for quantitative exports; :func:`save_super_resolved` writes it to an
+  image file.
 - :func:`plot_overlay`: matplotlib overlay of atoms on an acquisition.
 """
 
@@ -15,7 +19,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 
 import numpy as np
 
@@ -88,26 +92,30 @@ def splat(
 
     Parameters
     ----------
-    rec : one reconstruction, or several frames of one stack.
-    sigma_px : width of each splat in *source* pixels, typically the
-        localisation precision, a fraction of the PSF width.
-    upsample : rendered pixels per source pixel along each axis.
-    n_threads : threads across frames (0 = every core).
-    radius_sigmas : splat window half-width; each window sums to the atom's
-        amplitude.
+    rec : Reconstruction, StackReconstruction or sequence of Reconstruction
+        One reconstruction, or several frames of one stack.
+    sigma_px : float
+        Width of each splat in *source* pixels, typically the localisation
+        precision, a fraction of the PSF width.
+    upsample : int
+        Rendered pixels per source pixel along each axis.
+    n_threads : int
+        Threads across frames (0 = every core).
+    radius_sigmas : float
+        Splat window half-width; each window sums to the atom's amplitude.
 
     Returns
     -------
-    float32 array of shape ``(Ny*q, Nx*q)`` for one reconstruction, else
-    ``(F, Ny*q, Nx*q)``. Pixel ``(0, 0)`` is centred on source pixel
-    ``(0, 0)``; see :func:`upsampled_pixel_size` for the pixel size.
+    ndarray
+        float32, of shape ``(Ny*q, Nx*q)`` for one reconstruction, else
+        ``(F, Ny*q, Nx*q)``. Pixel ``(0, 0)`` is centred on source pixel
+        ``(0, 0)``; see :func:`upsampled_pixel_size` for the pixel size.
     """
     from sfw._backends import load_backend
+    from sfw._validate import require_int, require_positive
 
-    if not (np.isfinite(sigma_px) and sigma_px > 0.0):
-        raise ValueError(f"sigma_px must be finite and > 0, got {sigma_px!r}")
-    if int(upsample) != upsample or upsample < 1:
-        raise ValueError(f"upsample must be an int >= 1, got {upsample!r}")
+    require_positive("sigma_px", sigma_px)
+    require_int("upsample", upsample, min_value=1)
     a, pos, offsets, grid, shape, single = _flatten(rec)
     ny, nx = shape
     gauche, droit = grid.bounds(nx)
@@ -126,48 +134,26 @@ def splat(
     return out[0] if single else out
 
 
-def gaussian_image(
+def _rasterise(
     a: np.ndarray,
     x: np.ndarray,
     *,
     N: int,
     sigma: float,
-    extent: tuple[float, float] = (0.0, 1.0),
-    N_y: int | None = None,
+    extent: tuple[float, float],
+    N_y: int,
 ) -> np.ndarray:
-    """Rasterise a discrete measure as a sum of full-plane-normalised Gaussians.
+    """Sum of full-plane-normalised Gaussians on an ``(N_y, N)`` grid.
 
-    Parameters
-    ----------
-    a : (N,) amplitudes.
-    x : (N, 2) positions; column 0 is the row (y) coordinate, column 1 the
-        column (x) coordinate, both in the same units as ``extent``.
-    N : column-axis grid size (``Nx``); the output width.
-    sigma : Gaussian PSF parameter, in the same units as ``extent``.
-    extent : (left, right) bounds of the column (x) axis. The row (y) axis
-        inherits the same pixel pitch and spans
-        ``[extent[0], extent[0] + (extent[1]-extent[0])*N_y/N]``.
-    N_y : row-axis grid size (``Ny``). Defaults to ``N`` for a square output.
-
-    Returns
-    -------
-    img : (N_y, N) float32 array, indexed [row=y, col=x]. Interior atoms sum
-        to their amplitude; border atoms retain only their in-frame flux.
+    ``x`` holds ``[y, x]`` positions and ``sigma`` a width, both in the units of
+    ``extent``, the ``(first, last)`` column-centre coordinates. The row axis
+    keeps the column pitch: it spans ``extent[0] + range_x * [0, N_y / N]``.
     """
     a = np.asarray(a, dtype=np.float64).reshape(-1)
     x = np.asarray(x, dtype=np.float64).reshape(-1, 2)
-    Ny = int(N) if N_y is None else int(N_y)
-    Nx = int(N)
-    if Ny <= 0 or Nx <= 0:
-        raise ValueError("N and N_y must be > 0")
-    if x.shape[0] != a.size:
-        raise ValueError("a and x must contain the same number of atoms")
+    Ny, Nx = int(N_y), int(N)
     if not np.isfinite(a).all() or not np.isfinite(x).all():
-        raise ValueError("a and x must contain only finite values")
-    if not np.isfinite(sigma) or sigma <= 0.0:
-        raise ValueError("sigma must be finite and > 0")
-    if not np.isfinite(extent).all() or not extent[1] > extent[0]:
-        raise ValueError("extent must be finite with right > left")
+        raise ValueError("amplitudes and positions must be finite")
     if a.size == 0:
         return np.zeros((Ny, Nx), dtype=np.float32)
 
@@ -204,106 +190,121 @@ def gaussian_image(
     return img
 
 
-def measure_to_pixels(
-    x: np.ndarray,
-    Ny: int,
-    Nx: int,
-    extent: tuple[float, float] = (0.0, 1.0),
-) -> tuple[np.ndarray, np.ndarray]:
-    """Convert measure positions (domain units) to pixel coordinates.
+def gaussian_image(
+    rec: Reconstruction | StackReconstruction | Sequence[Reconstruction],
+    *,
+    sigma_px: float,
+    upsample: int = 1,
+) -> np.ndarray:
+    """Rasterise every atom of ``rec`` on one image of full-plane-normalised
+    Gaussians.
 
-    Same convention as :meth:`sfw.Grid.to_pixels`, for callers holding an
-    ``extent`` rather than a :class:`sfw.Grid`: the ``(N-1)/range`` scale of the
-    C++ forward model (``pixel_scale_x/y``) and :func:`gaussian_image`. Pixel
-    pitch is isotropic, so for a non-square frame the row (y) axis spans
-    ``[extent[0], extent[0] + range_x * Ny / Nx]`` while the column (x) axis
-    spans ``extent``. A naive ``y * Ny`` therefore squashes one axis on
-    rectangular frames (it looks like a transpose); this helper applies the
-    correct per-axis scale.
+    Unlike :func:`splat`, which renders one image per frame with each window
+    summing to the atom's amplitude, this renders all frames of a stack on a
+    single image, and an atom near the border keeps only its in-frame flux.
 
     Parameters
     ----------
-    x : (N, 2) positions; column 0 is the row (y) coordinate, column 1 the
-        column (x) coordinate, both in ``extent`` units.
-    Ny, Nx : frame shape (rows, columns).
-    extent : (left, right) bounds of the column (x) axis.
+    rec : Reconstruction, StackReconstruction or sequence of Reconstruction
+        What to render.
+    sigma_px : float
+        Gaussian width, in source pixels.
+    upsample : int
+        Rendered pixels per source pixel along each axis.
 
     Returns
     -------
-    rows, cols : (N,) float arrays of pixel coordinates (row, column).
+    (Ny * upsample, Nx * upsample) ndarray
+        float32, laid out like :func:`splat`: pixel ``(0, 0)`` is centred on
+        source pixel ``(0, 0)``. Interior atoms sum to their amplitude.
     """
-    x = np.asarray(x, dtype=np.float64).reshape(-1, 2)
-    range_x = float(extent[1]) - float(extent[0])
-    range_y = range_x * Ny / Nx
-    rows = (x[:, 0] - extent[0]) * (Ny - 1) / range_y
-    cols = (x[:, 1] - extent[0]) * (Nx - 1) / range_x
-    return rows, cols
+    from sfw._validate import require_int, require_positive
+
+    require_positive("sigma_px", sigma_px)
+    q = require_int("upsample", upsample, min_value=1)
+    a, pos, _, grid, (ny, nx), _ = _flatten(rec)
+    return _rasterise(
+        a,
+        pos,
+        N=nx * q,
+        N_y=ny * q,
+        sigma=float(sigma_px) * grid.pitch,
+        extent=grid.bounds(nx),
+    )
 
 
 def save_super_resolved(
-    a: np.ndarray,
-    x: np.ndarray,
+    rec: Reconstruction | StackReconstruction | Sequence[Reconstruction],
     output_path: str | Path,
     *,
-    N: int,
-    sigma: float,
-    extent: tuple[float, float] = (0.0, 1.0),
+    sigma_px: float,
+    upsample: int = 4,
     cmap: str = "hot",
-    N_y: int | None = None,
 ) -> np.ndarray:
-    """Render ``(a, x)`` to a ``(N_y or N) x N`` grid and write it as an image."""
+    """Render ``rec`` with :func:`gaussian_image`, write it as an image file
+    (row 0 at the top) and return it."""
     import matplotlib.pyplot as plt
 
-    img = gaussian_image(a, x, N=N, sigma=sigma, extent=extent, N_y=N_y)
+    img = gaussian_image(rec, sigma_px=sigma_px, upsample=upsample)
     vmax = float(img.max())
     plt.imsave(str(output_path), img, cmap=cmap, vmin=0.0, vmax=vmax)
     return img
 
 
+def _marker_sizes(a: np.ndarray) -> np.ndarray | float:
+    """Marker areas proportional to amplitude, 10 to 100 points squared."""
+    peak = float(np.max(np.abs(a))) if a.size else 0.0
+    if not peak > 0.0:
+        return 30.0
+    return 10.0 + 90.0 * np.abs(a) / peak
+
+
 def plot_overlay(
-    a: np.ndarray,
-    x: np.ndarray,
+    rec: Reconstruction | StackReconstruction | Sequence[Reconstruction],
     acquis: np.ndarray | None = None,
     *,
-    extent: tuple[float, float] = (0.0, 1.0),
     ax: plt.Axes | None = None,
     title: str | None = None,
+    origin: Literal["upper", "lower"] = "upper",
 ):
-    """Overlay reconstructed Diracs on an optional acquisition image.
+    """Overlay the atoms of ``rec`` on an optional acquisition image.
+
+    Atoms are plotted in source-pixel coordinates, exactly over
+    ``ax.imshow(acquis, origin=origin)``: row 0 at the top with
+    ``origin="upper"`` (the default, as for camera frames), at the bottom with
+    ``origin="lower"`` (the astronomy convention). Marker area grows with
+    amplitude.
 
     Returns the matplotlib ``Figure`` containing the plot.
     """
     import matplotlib.pyplot as plt
 
+    if origin not in ("upper", "lower"):
+        raise ValueError(f"origin must be 'upper' or 'lower', got {origin!r}")
+    a, pos, _, grid, shape, _ = _flatten(rec)
     if ax is None:
         fig, ax = plt.subplots()
     else:
         fig = ax.figure
 
     if acquis is not None:
-        acquis = np.asarray(acquis)
-        # The row axis keeps the column pitch, so a rectangular frame spans
-        # [extent[0], extent[0] + range_x * Ny / Nx] vertically.
-        ny, nx = acquis.shape[:2]
-        top = extent[0] + (extent[1] - extent[0]) * ny / nx
-        im = ax.imshow(
-            acquis,
-            cmap="gray",
-            extent=(extent[0], extent[1], extent[0], top),
-            origin="lower",
-        )
+        im = ax.imshow(np.asarray(acquis), cmap="gray", origin=origin)
         fig.colorbar(im, ax=ax)
+    else:
+        ny, nx = shape
+        ax.set_xlim(-0.5, nx - 0.5)
+        ax.set_ylim(*((ny - 0.5, -0.5) if origin == "upper" else (-0.5, ny - 0.5)))
+        ax.set_aspect("equal")
 
-    a = np.asarray(a).reshape(-1)
-    x = np.asarray(x).reshape(-1, 2)
     if a.size > 0:
+        rows, cols = grid.to_pixels(pos, shape).T
         ax.scatter(
-            x[:, 1],
-            x[:, 0],
+            cols,
+            rows,
             marker="+",
             c="orange",
             label="Reconstructed Diracs",
-            s=a * 100.0,
+            s=_marker_sizes(a),
         )
         ax.legend()
 

@@ -10,7 +10,7 @@ residual (bottom) for each mode.
 
 Usage
 -----
-    STPSF_PATH=$PWD/../stpsf-data uv run python examples/astro/compare_psf_modes.py
+    uv run python examples/astro/compare_psf_modes.py
 """
 
 from __future__ import annotations
@@ -23,19 +23,10 @@ import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import numpy as np
+from _common import DATA_DIR, even, require, rms
 
 import sfw
 from sfw import astro
-
-_DATA = Path(__file__).resolve().parents[2].parent / "ops-astro/data"
-
-
-def _even(n: int) -> int:
-    return n if n % 2 == 0 else n - 1
-
-
-def _rms(r: np.ndarray) -> float:
-    return float(np.sqrt(np.mean(r**2)))
 
 
 def _overlay(ax, img, x_px, a, title):
@@ -47,7 +38,7 @@ def _overlay(ax, img, x_px, a, title):
 
 def main() -> None:
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("--image", type=Path, default=_DATA / "crop_clumpy_no_bg.fits")
+    p.add_argument("--image", type=Path, default=DATA_DIR / "crop_clumpy_no_bg.fits")
     p.add_argument("--filter", default="F444W")
     p.add_argument("--regul", type=float, default=8e-2)
     p.add_argument("--max-iter", type=int, default=200)
@@ -59,15 +50,16 @@ def main() -> None:
         "--out", type=Path, default=Path("reconstructions/compare_psf_modes.png")
     )
     args = p.parse_args()
+    require(args.image)
 
     try:
         import stpsf  # noqa: F401
     except ImportError:
-        print("[!] stpsf not installed — install with `uv pip install -e '.[astro]'`.")
+        print("[!] stpsf not installed — install it with `uv sync --extra astro`.")
         return
 
     img = astro.load_fits_image(args.image, normalize=True)
-    Ny, Nx = _even(img.shape[0]), _even(img.shape[1])
+    Ny, Nx = even(img.shape[0]), even(img.shape[1])
     img = img[:Ny, :Nx]
     dr0, dr1, dc0, dc1 = args.det_region
 
@@ -117,20 +109,20 @@ def main() -> None:
 
     print("\n=== reconstruction comparison ===")
     print(f"{'mode':<18}{'clumps':>8}{'resid RMS':>12}")
-    print(f"{'gaussian':<18}{rg.n_spikes:>8}{_rms(resid_g):>12.4g}")
-    print(f"{'true PSF':<18}{rt.n_spikes:>8}{_rms(resid_t):>12.4g}")
-    print(f"{'true PSF (FoV)':<18}{fr.n_spikes:>8}{_rms(resid_f):>12.4g}")
+    print(f"{'gaussian':<18}{rg.n_spikes:>8}{rms(resid_g):>12.4g}")
+    print(f"{'true PSF':<18}{rt.n_spikes:>8}{rms(resid_t):>12.4g}")
+    print(f"{'true PSF (FoV)':<18}{fr.n_spikes:>8}{rms(resid_f):>12.4g}")
 
     # Figure (all in pixel coordinates).
     fig, axes = plt.subplots(2, 3, figsize=(16, 10))
-    _overlay(axes[0, 0], img, xg * (Nx - 1), rg.a, f"Gaussian σ ({rg.n_spikes})")
-    _overlay(axes[0, 1], img, xt * (Nx - 1), rt.a, f"true PSF ({rt.n_spikes})")
+    _overlay(axes[0, 0], img, rg.to_pixels(), rg.a, f"Gaussian σ ({rg.n_spikes})")
+    _overlay(axes[0, 1], img, rt.to_pixels(), rt.a, f"true PSF ({rt.n_spikes})")
     _overlay(axes[0, 2], img, fr.x, fr.a, f"true PSF — FoV ({fr.n_spikes})")
     vmax = max(np.abs(resid_g).max(), np.abs(resid_t).max(), np.abs(resid_f).max())
     for ax, r, t in (
-        (axes[1, 0], resid_g, f"Gaussian residual (RMS={_rms(resid_g):.3g})"),
-        (axes[1, 1], resid_t, f"true PSF residual (RMS={_rms(resid_t):.3g})"),
-        (axes[1, 2], resid_f, f"true PSF FoV residual (RMS={_rms(resid_f):.3g})"),
+        (axes[1, 0], resid_g, f"Gaussian residual (RMS={rms(resid_g):.3g})"),
+        (axes[1, 1], resid_t, f"true PSF residual (RMS={rms(resid_t):.3g})"),
+        (axes[1, 2], resid_f, f"true PSF FoV residual (RMS={rms(resid_f):.3g})"),
     ):
         im = ax.imshow(r, cmap="seismic", origin="lower", vmin=-vmax, vmax=vmax)
         ax.set_title(t)

@@ -1,7 +1,7 @@
 """Physical coordinate grid of a frame.
 
 Replaces the loose ``gauche`` / ``droit`` scalar pair that used to be threaded
-through every entry point.  Positions returned by the solver (``SFWResult.x``)
+through every entry point.  Positions returned by the solver (``Reconstruction.positions``)
 and the PSF width ``sigma`` both live in the units this object defines.
 
 Why ``pitch`` and not ``droit``
@@ -40,7 +40,7 @@ from dataclasses import dataclass
 
 import numpy as np
 
-__all__ = ["Grid"]
+__all__ = ["Grid", "resolve_grid"]
 
 
 def _frame_shape(shape) -> tuple[int, int]:
@@ -80,30 +80,29 @@ class Grid:
     # ── constructors ─────────────────────────────────────────────────────────
 
     @classmethod
-    def from_bounds(cls, gauche: float, droit: float, Nx: int) -> Grid:
-        """Build from the legacy ``(gauche, droit)`` pair for an ``Nx``-wide frame.
+    def from_bounds(cls, first: float, last: float, Nx: int) -> Grid:
+        """Grid whose first and last column centres of an ``Nx``-wide frame are
+        at ``first`` and ``last``.
 
-        ``droit`` maps to the *centre* of the last column, so the pitch spans
-        ``Nx - 1`` gaps, matching ``pixel_scale_x = (Nx-1)/range_x`` in the
-        backend.
+        The pitch spans ``Nx - 1`` gaps, matching ``pixel_scale_x =
+        (Nx-1)/range_x`` in the backend. :meth:`bounds` is the inverse.
         """
         if Nx < 2:
             raise ValueError(f"Nx must be >= 2, got {Nx}")
-        if not droit > gauche:
-            raise ValueError(f"droit must be > gauche, got {gauche!r}, {droit!r}")
-        return cls(
-            origin=float(gauche), pitch=(float(droit) - float(gauche)) / (Nx - 1)
-        )
+        if not last > first:
+            raise ValueError(f"last must be > first, got {first!r}, {last!r}")
+        return cls(origin=float(first), pitch=(float(last) - float(first)) / (Nx - 1))
 
     @classmethod
     def unit(cls, Nx: int) -> Grid:
-        """The historical normalised domain: ``gauche=0``, ``droit=1``."""
+        """The normalised domain: columns of an ``Nx``-wide frame span ``[0, 1]``."""
         return cls.from_bounds(0.0, 1.0, Nx)
 
     # ── derived geometry ─────────────────────────────────────────────────────
 
     def bounds(self, Nx: int) -> tuple[float, float]:
-        """``(gauche, droit)`` for an ``Nx``-wide frame, as the backend takes them."""
+        """``(first, last)`` column-centre coordinates of an ``Nx``-wide frame
+        (the backend's ``gauche`` / ``droit``)."""
         if Nx < 2:
             raise ValueError(f"Nx must be >= 2, got {Nx}")
         return self.origin, self.origin + self.pitch * (Nx - 1)
@@ -155,8 +154,8 @@ class Grid:
         """Convert a PSF width in pixels to this grid's physical units.
 
         Deliberately *not* ``sigma_px * pitch``.  The backend samples the PSF on
-        a periodic grid of ``Nx`` points spanning ``range_x`` (``build_psf`` in
-        ``_cpp/forward_model.hpp``), so one pixel of PSF width is ``range_x / Nx``,
+        ``Nx`` points per ``range_x`` (``get_model`` in ``_cpp/forward_model.hpp``),
+        so one pixel of PSF width is ``range_x / Nx``,
         whereas positions are scattered with a pitch of ``range_x / (Nx-1)``.
         The two conventions differ by a factor ``(Nx-1)/Nx``, 0.4 % at Nx=256.  This
         reproduces the backend's convention exactly rather than papering over
@@ -169,3 +168,12 @@ class Grid:
         """Inverse of :meth:`sigma_from_px`."""
         _, droit = self.bounds(Nx)
         return float(sigma) * Nx / (droit - self.origin)
+
+
+def resolve_grid(grid: Grid | None, nx: int) -> Grid:
+    """``grid``, or :meth:`Grid.unit` for an ``nx``-wide frame when ``None``."""
+    if grid is None:
+        return Grid.unit(nx)
+    if not isinstance(grid, Grid):
+        raise TypeError(f"grid must be a sfw.Grid, got {type(grid).__name__}")
+    return grid

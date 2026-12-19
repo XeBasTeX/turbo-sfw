@@ -4,7 +4,13 @@ from __future__ import annotations
 
 import numpy as np
 import pytest
-from _helpers import closest_dist, gaussian_stack, make_synth_frame, pedestal_stack
+from _helpers import (
+    PEDESTAL_TRUTH,
+    closest_dist,
+    gaussian_stack,
+    make_synth_frame,
+    pedestal_stack,
+)
 
 N = 32
 SIGMA_PX = 1.5
@@ -116,8 +122,17 @@ def test_cli_subtracts_background(tmp_path, main):
     inp, out = tmp_path / "stack.tif", tmp_path / "out.npz"
     _write_tiff(inp, pedestal_stack(sigma=SIGMA_PEDESTAL))
     assert main([str(inp), "-o", str(out), "--sigma", f"{SIGMA_PEDESTAL}"]) == 0
-    counts = np.bincount(np.load(out)["frame_idx"], minlength=4)
-    assert np.all(counts >= 3) and np.all(counts <= 5), counts
+    data = np.load(out)
+    for i in range(4):
+        a, x = data["a"][data["frame_idx"] == i], data["x"][data["frame_idx"] == i]
+        # Every source is found, and the pedestal adds no detection away from
+        # them. Faint split atoms next to a source survive pruning and their
+        # number varies with platform FFT/BLAS rounding, so they are not counted.
+        for position in PEDESTAL_TRUTH:
+            assert closest_dist(x, position) < 1.5 * SIGMA_PEDESTAL, (i, position)
+        dists = [min(closest_dist(p, t) for t in PEDESTAL_TRUTH) for p in x]
+        assert max(dists) < 2 * SIGMA_PEDESTAL, (i, x)
+        assert np.count_nonzero(a > 0.05 * a.max()) == 3, (i, a)
 
 
 def test_cli_n_frames_limits_the_stack(tmp_path, main):
@@ -156,22 +171,26 @@ def test_cli_missing_input_returns_2(tmp_path, main, capsys):
 @pytest.mark.parametrize(
     ("extra", "message"),
     [
-        (["--n-frames", "0"], "--n-frames must be > 0"),
+        (["--n-frames", "0"], "--n-frames: must be > 0"),
         # A negative count used to slice frames off the end silently.
-        (["--n-frames", "-1"], "--n-frames must be > 0"),
-        (["--batch-size", "0"], "--batch-size must be > 0"),
-        (["--max-iter", "0"], "--max-iter must be > 0"),
-        (["--max-iter", "2", "--max-spikes", "2"], "alias of --max-iter"),
-        (["--n-threads", "-1"], "--n-threads must be >= 0"),
-        (["--pitch", "1.0", "--gauche", "0"], "conflicts"),
+        (["--n-frames", "-1"], "--n-frames: must be > 0"),
+        (["--batch-size", "0"], "--batch-size: must be > 0"),
+        (["--max-iter", "0"], "--max-iter: must be > 0"),
+        (["--n-threads", "-1"], "--n-threads: must be >= 0"),
+        (["--lambda-scale", "0"], "--lambda-scale: must be > 0"),
+        (["--regul", "-1"], "--regul: must be > 0"),
+        (["--regul", "nan"], "--regul: must be > 0"),
     ],
 )
-def test_cli_rejects_invalid_options(tmp_path, main, extra, message):
+def test_cli_rejects_invalid_options(tmp_path, main, capsys, extra, message):
     inp, out = tmp_path / "stack.tif", tmp_path / "out.npz"
     _write_tiff(inp, [_frame(_spots(0), 0)])
 
-    with pytest.raises(SystemExit, match=message):
+    with pytest.raises(SystemExit) as excinfo:
         main([str(inp), "-o", str(out), "--sigma", f"{SIGMA}", *extra])
+    # argparse reports bad values on stderr with exit code 2; option conflicts
+    # exit with the message itself.
+    assert message in f"{excinfo.value.code}\n{capsys.readouterr().err}"
     assert not out.exists()
 
 
@@ -203,12 +222,37 @@ def test_cli_sigma_px_matches_sigma_in_grid_units(tmp_path, main):
     np.testing.assert_allclose(np.load(outs[0])["x"], np.load(outs[1])["x"], atol=1e-6)
 
 
-def test_cli_max_spikes_is_a_deprecated_alias(tmp_path, main, capsys):
+def test_cli_max_iter_caps_the_detections(tmp_path, main):
     inp, out = tmp_path / "stack.tif", tmp_path / "out.npz"
     _write_tiff(inp, [_frame(_spots(0), 0)])
     assert (
-        main([str(inp), "-o", str(out), "--sigma", f"{SIGMA}", "--max-spikes", "1"])
-        == 0
+        main([str(inp), "-o", str(out), "--sigma", f"{SIGMA}", "--max-iter", "1"]) == 0
     )
-    assert "--max-spikes is deprecated" in capsys.readouterr().err
     assert len(np.load(out)["a"]) == 1
+
+
+@pytest.mark.parametrize(
+    "lam_args",
+    [
+        ["--lambda-scale", "auto"],
+        ["--regul", "certificate"],
+    ],
+)
+def test_cli_supports_automatic_lambda(tmp_path, main, lam_args):
+    inp, out = tmp_path / "stack.tif", tmp_path / "out.npz"
+    _write_tiff(inp, pedestal_stack(n_frames=2, sigma=SIGMA_PEDESTAL))
+    rc = main(
+        [
+            str(inp),
+            "-o",
+            str(out),
+            "--sigma",
+            f"{SIGMA_PEDESTAL}",
+            "--n-threads",
+            "1",
+            *lam_args,
+        ]
+    )
+    assert rc == 0
+    counts = np.bincount(np.load(out)["frame_idx"], minlength=2)
+    assert np.all(counts >= 3) and np.all(counts <= 5), counts

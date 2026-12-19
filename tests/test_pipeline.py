@@ -37,16 +37,18 @@ def test_batching_does_not_change_the_result():
     one = sfw.reconstruct_stack(stack, SIGMA, batch_size=1, n_threads=1)
     many = sfw.reconstruct_stack(stack, SIGMA, batch_size=5, n_threads=1)
     np.testing.assert_array_equal(one.frame_idx, many.frame_idx)
-    np.testing.assert_allclose(one.positions, many.positions)
+    np.testing.assert_array_equal(one.positions, many.positions)
 
 
 def test_thread_count_does_not_change_the_result():
+    # Bit for bit: each thread plans its own FFTs, and FFTW_ESTIMATE gives
+    # every thread (and every run) the same plan.
     stack = pedestal_stack(n_frames=6)
     serial = sfw.reconstruct_stack(stack, SIGMA, n_threads=1)
     parallel = sfw.reconstruct_stack(stack, SIGMA, n_threads=4)
     np.testing.assert_array_equal(serial.frame_idx, parallel.frame_idx)
-    np.testing.assert_allclose(serial.positions, parallel.positions)
-    np.testing.assert_allclose(serial.a, parallel.a)
+    np.testing.assert_array_equal(serial.positions, parallel.positions)
+    np.testing.assert_array_equal(serial.a, parallel.a)
 
 
 def test_iterator_yields_contiguous_batches():

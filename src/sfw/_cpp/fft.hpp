@@ -13,10 +13,12 @@
 #include <algorithm>
 #include <complex>
 #include <concepts>
+#include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <memory>
 #include <mutex>
+#include <new>
 #include <stdexcept>
 #include <utility>
 #include <vector>
@@ -46,6 +48,13 @@ concept FftEngine = std::floating_point<T> && requires(E &e, const E &ce) {
 #ifdef SFW_HAVE_FFTW3
 
 // ── FFTW3 backend ───────────────────────────────────────────────────────────
+
+// FFTW_ESTIMATE, not FFTW_MEASURE: a measured plan is chosen by timing, so it
+// can differ between runs and between threads and round differently, which
+// made reconstructions irreproducible. On 64x64 frames the estimated plan is
+// no slower. Spelled out (FFTW_ESTIMATE is 64U) because the macro, (1U << 6),
+// trips bugprone-signed-bitwise.
+inline constexpr unsigned kFftwPlannerFlags = 64U;
 
 template <std::floating_point T> struct FftwTraits;
 
@@ -165,10 +174,11 @@ public:
       throw std::bad_alloc();
     }
     const std::scoped_lock lock(fftw_plan_mutex());
-    plan_fwd_ = Tr::r2c(ny_, nx_, real_.get(),
-                        reinterpret_cast<Cx *>(complex_.get()), FFTW_MEASURE);
+    plan_fwd_ =
+        Tr::r2c(ny_, nx_, real_.get(), reinterpret_cast<Cx *>(complex_.get()),
+                kFftwPlannerFlags);
     plan_inv_ = Tr::c2r(ny_, nx_, reinterpret_cast<Cx *>(complex_.get()),
-                        real_.get(), FFTW_MEASURE);
+                        real_.get(), kFftwPlannerFlags);
   }
 
   ~FftwEngine() {
@@ -413,23 +423,35 @@ struct CtxKey {
   [[nodiscard]] bool operator==(const CtxKey &) const noexcept = default;
 };
 
+// The PSF as the forward model uses it. `stamp` is its value at integer
+// offsets, centred on element (rows / 2, cols / 2): what the certificate
+// correlates with. `coeffs` holds the cubic B-spline coefficients of a custom
+// kernel, centred the same way; it is empty for the analytic Gaussian.
+template <std::floating_point T> struct PsfStamps {
+  Mat<T> stamp;
+  Mat<T> coeffs;
+};
+
 template <std::floating_point T> struct PlanContext {
   CtxKey key;
   // Copy of the custom PSF kernel (empty for the analytic Gaussian), compared
   // on a hash hit so a hash collision can never reuse the wrong PSF.
   Mat<T> kernel;
-  // The normalised PSF in space, centred on element (rows / 2, cols / 2), and
-  // its spectrum over the padded grid (padded_ny(key) x padded_nx(key)).
+  // The normalised PSF at integer offsets, centred on element (rows / 2,
+  // cols / 2), its B-spline coefficients (custom kernels only) and the
+  // stamp's spectrum over the padded grid (padded_ny(key) x padded_nx(key)).
   Mat<T> stamp;
+  Mat<T> coeffs;
   FFT2D<T> f2d;
   MatC<T> h_f;
   // Reusable (ny, nx) residual scratch buffer (zero-alloc hot path).
   Mat<T> r_scratch;
 
-  PlanContext(CtxKey k, Mat<T> kern, Mat<T> psf, FFT2D<T> &&fft,
+  PlanContext(CtxKey k, Mat<T> kern, PsfStamps<T> psf, FFT2D<T> &&fft,
               MatC<T> &&psf_f)
-      : key(k), kernel(std::move(kern)), stamp(std::move(psf)),
-        f2d(std::move(fft)), h_f(std::move(psf_f)), r_scratch(k.ny, k.nx) {}
+      : key(k), kernel(std::move(kern)), stamp(std::move(psf.stamp)),
+        coeffs(std::move(psf.coeffs)), f2d(std::move(fft)),
+        h_f(std::move(psf_f)), r_scratch(k.ny, k.nx) {}
 
   [[nodiscard]] bool matches(const CtxKey &k,
                              const Mat<T> *custom_kernel) const {
@@ -487,18 +509,18 @@ template <std::floating_point T>
 
 // Small per-thread LRU cache (capacity 8) so alternating between
 // reconstruction and rendering at different resolutions does not thrash
-// FFTW_MEASURE plans.  Returns shared_ptr so live ForwardModels never dangle.
+// FFTW plans.  Returns shared_ptr so live ForwardModels never dangle.
 template <std::floating_point T> class PlanCache {
   static constexpr size_t kCapacity = 8;
   std::vector<std::shared_ptr<PlanContext<T>>> entries_;
 
 public:
-  // `build_stamp_fn()` returns the normalised spatial PSF stamp; its spectrum
-  // over the padded grid is computed here.
+  // `build_psf_fn()` returns the PsfStamps; the stamp's spectrum over the
+  // padded grid is computed here.
   template <typename BuilderFn>
   std::shared_ptr<PlanContext<T>> get_or_build(const CtxKey &key,
                                                const Mat<T> *custom_kernel,
-                                               BuilderFn &&build_stamp_fn) {
+                                               BuilderFn &&build_psf_fn) {
     for (size_t i = 0; i < entries_.size(); ++i) {
       if (entries_[i]->matches(key, custom_kernel)) {
         if (i != 0) {
@@ -511,12 +533,12 @@ public:
     }
     // Build before mutating cache: a rejected PSF leaves existing entries
     // intact.
-    Mat<T> stamp = build_stamp_fn();
+    PsfStamps<T> psf = build_psf_fn();
     FFT2D<T> f2d(padded_ny(key), padded_nx(key));
-    MatC<T> h_f = stamp_spectrum(stamp, f2d);
+    MatC<T> h_f = stamp_spectrum(psf.stamp, f2d);
     auto ctx = std::make_shared<PlanContext<T>>(
         key, (custom_kernel != nullptr) ? *custom_kernel : Mat<T>(),
-        std::move(stamp), std::move(f2d), std::move(h_f));
+        std::move(psf), std::move(f2d), std::move(h_f));
     if (entries_.size() >= kCapacity) {
       entries_.pop_back();
     }

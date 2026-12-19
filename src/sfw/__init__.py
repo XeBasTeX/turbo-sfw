@@ -5,14 +5,15 @@ One frame::
     import sfw
 
     grid = sfw.Grid.unit(frame.shape[1])            # positions in [0, 1]
-    run = sfw.create_runner(grid, sfw.GaussianPSF(sigma_px=1.5))
-    sub, regul = sfw.prepare_frame(frame)           # background + noise-based λ
+    psf = sfw.GaussianPSF(sigma_px=1.5)
+    run = sfw.create_runner(grid, psf)
+    sub, regul = sfw.prepare_frame(frame, regul="auto", psf=psf)
     rec = run(sub, regul)                           # -> sfw.Reconstruction
     rec.positions, rec.a, rec.to_pixels(), rec.stop_reason
 
 A whole stack (what the CLI and napari plugin run)::
 
-    rec = sfw.reconstruct_stack(stack, sfw.GaussianPSF(1.5))
+    rec = sfw.reconstruct_stack(stack, sfw.GaussianPSF(1.5), lambda_scale="auto")
     image = sfw.render.splat(rec, upsample=8, sigma_px=0.2)
 
 Units: positions are in :class:`Grid` units; PSF and render widths are in
@@ -47,6 +48,12 @@ from sfw.psf import (
     estimate_psf_sigma,
     fit_gaussian_sigma,
 )
+from sfw.regularization import (
+    DEFAULT_ALPHA,
+    LambdaMethod,
+    estimate_lambda,
+    estimate_lambda_scale,
+)
 from sfw.result import Reconstruction
 from sfw.solver import (
     DEFAULT_MAX_ITER,
@@ -69,6 +76,7 @@ def __getattr__(name: str):
 
 
 __all__ = [
+    "DEFAULT_ALPHA",
     "DEFAULT_LAMBDA_SCALE",
     "DEFAULT_MAX_ITER",
     "AmplitudeOptimizer",
@@ -77,6 +85,7 @@ __all__ = [
     "GaussianPSF",
     "Grid",
     "KernelPSF",
+    "LambdaMethod",
     "Reconstruction",
     "Runner",
     "SigmaCheck",
@@ -87,6 +96,8 @@ __all__ = [
     "create_amplitude_optimizer",
     "create_runner",
     "estimate_background",
+    "estimate_lambda",
+    "estimate_lambda_scale",
     "estimate_psf_sigma",
     "fit_gaussian_sigma",
     "iter_reconstruct_stack",

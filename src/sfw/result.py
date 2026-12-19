@@ -8,14 +8,17 @@ picklable, identical for every backend, and aware of the grid it lives on.
 
 from __future__ import annotations
 
-import warnings
 from dataclasses import dataclass, field, replace
+from typing import Literal, cast
 
 import numpy as np
 
 from sfw.grid import Grid
 
-__all__ = ["Reconstruction"]
+__all__ = ["Reconstruction", "StopReason"]
+
+StopReason = Literal["certificate", "stalled", "max_iter"]
+"""Why the SFW outer loop ended for a frame."""
 
 
 def _readonly(arr: np.ndarray) -> np.ndarray:
@@ -41,24 +44,31 @@ class Reconstruction:
         Shape of the frame that was solved.
     stop_reason : str
         ``"certificate"`` (converged: dual certificate max <= 1), ``"stalled"``
-        (the new atom repeated the previous pixel, the usual exit) or
+        (the peak repeated or recovery stopped improving the fit) or
         ``"max_iter"`` (the iteration cap was reached: not converged).
     max_eta : float
-        Signed dual-certificate maximum at the last check.
+        Signed dual-certificate maximum at the last check, divided by
+        ``regul``: the frame is certified (no position is worth a new atom)
+        when it is ``<= 1``.
     energy : (n_iter,) float64
         Objective value after each outer iteration.
     runtime : float
         Solver wall time in seconds, excluding FFT plan and PSF setup.
+    regul : float
+        The regularisation ``λ`` the frame was solved with, in the units of
+        the solved frame (``nan`` when unknown). After ``run(frame)`` with
+        automatic ``λ`` this is the estimated value.
     """
 
     a: np.ndarray
     positions: np.ndarray
     grid: Grid
     shape: tuple[int, int]
-    stop_reason: str
+    stop_reason: StopReason
     max_eta: float = float("nan")
     energy: np.ndarray = field(default_factory=lambda: np.zeros(0))
     runtime: float = 0.0
+    regul: float = float("nan")
 
     def __post_init__(self) -> None:
         a = np.array(self.a, dtype=np.float64).reshape(-1)
@@ -71,6 +81,7 @@ class Reconstruction:
             self, "energy", _readonly(np.array(self.energy, dtype=np.float64))
         )
         object.__setattr__(self, "shape", (int(self.shape[0]), int(self.shape[1])))
+        object.__setattr__(self, "regul", float(self.regul))
 
     @property
     def n_spikes(self) -> int:
@@ -109,29 +120,30 @@ class Reconstruction:
         return replace(self, a=self.a[keep], positions=self.positions[keep])
 
     def scaled(self, factor: float) -> Reconstruction:
-        """Copy with amplitudes multiplied by ``factor`` (energy by its square)."""
-        return replace(self, a=self.a * factor, energy=self.energy * factor**2)
+        """Copy in data units multiplied by ``factor``.
 
-    @property
-    def x(self) -> np.ndarray:
-        """Deprecated: flat ``[y0, x0, y1, x1, ...]``; use :attr:`positions`."""
-        warnings.warn(
-            "Reconstruction.x is deprecated; use .positions, a (K, 2) array.",
-            DeprecationWarning,
-            stacklevel=2,
+        Amplitudes and ``regul`` scale by ``factor``, energy by its square.
+        """
+        return replace(
+            self,
+            a=self.a * factor,
+            energy=self.energy * factor**2,
+            regul=self.regul * factor,
         )
-        return self.positions.reshape(-1)
 
     @classmethod
-    def _from_backend(cls, res, grid: Grid, shape: tuple[int, int]) -> Reconstruction:
+    def _from_backend(
+        cls, res, grid: Grid, shape: tuple[int, int], regul: float
+    ) -> Reconstruction:
         """Convert a C++ ``SFWResult``."""
         return cls(
             a=np.asarray(res.a, dtype=np.float64),
             positions=np.asarray(res.x, dtype=np.float64).reshape(-1, 2),
             grid=grid,
             shape=shape,
-            stop_reason=str(res.stop_reason),
+            stop_reason=cast("StopReason", str(res.stop_reason)),
             max_eta=float(res.max_eta),
             energy=np.asarray(res.energy, dtype=np.float64),
             runtime=float(res.runtime),
+            regul=float(regul),
         )

@@ -15,7 +15,10 @@
 #include "cppoptlib/linesearch/more_thuente.h"
 #include "cppoptlib/solver/lbfgs.h"
 
+#include <array>
+#include <cmath>
 #include <concepts>
+#include <cstddef>
 #include <cstdint>
 #include <stdexcept>
 #include <string>
@@ -69,58 +72,73 @@ using CppOptBase = std::conditional_t<std::is_same_v<T, float>,
 #pragma GCC diagnostic ignored "-Woverloaded-virtual"
 #endif
 
+// cppoptlib passes the gradient as an optional output vector; the shared
+// evaluators take a raw buffer, nullptr when no gradient is wanted.
+template <typename VectorType>
+[[nodiscard]] auto *gradient_buffer(VectorType *grad, Eigen::Index n) {
+  if (grad == nullptr) {
+    return static_cast<VectorType::Scalar *>(nullptr);
+  }
+  grad->resize(n);
+  return grad->data();
+}
+
 template <std::floating_point T, sfw::ForwardOperator<T> Model>
-struct ConvexProblem : CppOptBase<T, ConvexProblem<T, Model>> {
+class ConvexProblem : public CppOptBase<T, ConvexProblem<T, Model>> {
+public:
   using Base = CppOptBase<T, ConvexProblem<T, Model>>;
   using VectorType = Base::VectorType;
 
-  const sfw::PosMat<T> *x_ptr = nullptr;
-  const sfw::Mat<T> *acq_ptr = nullptr;
-  double lam = 0.0;
-  Model *model_ptr = nullptr;
+  ConvexProblem(const sfw::PosMat<T> &x, const sfw::Mat<T> &acq, double lam,
+                Model &model)
+      : x_(x), acq_(acq), lam_(lam), model_(model) {}
 
   T operator()(const VectorType &a_vec, VectorType *grad = nullptr) const {
-    T *grad_ptr = nullptr;
-    if (grad != nullptr) {
-      grad->resize(a_vec.size());
-      grad_ptr = grad->data();
-    }
-    return sfw::eval_convex_objective<T>(a_vec, *x_ptr, *acq_ptr, lam,
-                                         *model_ptr, grad_ptr);
+    return sfw::eval_convex_objective<T>(a_vec, x_, acq_, lam_, model_,
+                                         gradient_buffer(grad, a_vec.size()));
   }
+
+private:
+  const sfw::PosMat<T> &x_;
+  const sfw::Mat<T> &acq_;
+  double lam_;
+  Model &model_;
 };
 
 template <std::floating_point T, sfw::ForwardOperator<T> Model>
-struct JointProblem : CppOptBase<T, JointProblem<T, Model>> {
+class JointProblem : public CppOptBase<T, JointProblem<T, Model>> {
+public:
   using Base = CppOptBase<T, JointProblem<T, Model>>;
   using VectorType = Base::VectorType;
 
-  Eigen::Index K = 0;
-  const sfw::Mat<T> *acq_ptr = nullptr;
-  double lam = 0.0;
-  Model *model_ptr = nullptr;
+  JointProblem(Eigen::Index K, const sfw::Mat<T> &acq, double lam, Model &model)
+      : K_(K), acq_(acq), lam_(lam), model_(model) {}
 
   T operator()(const VectorType &params, VectorType *grad = nullptr) const {
-    T *grad_ptr = nullptr;
-    if (grad != nullptr) {
-      grad->resize(params.size());
-      grad_ptr = grad->data();
-    }
-    return sfw::eval_joint_objective<T>(params, K, *acq_ptr, lam, *model_ptr,
-                                        grad_ptr);
+    return sfw::eval_joint_objective<T>(params, K_, acq_, lam_, model_,
+                                        gradient_buffer(grad, params.size()));
   }
+
+private:
+  Eigen::Index K_;
+  const sfw::Mat<T> &acq_;
+  double lam_;
+  Model &model_;
 };
 
 #ifdef __GNUC__
 #pragma GCC diagnostic pop
 #endif
 
-// Standard Nocedal-style stopping tolerances (relative grad norm 1e-5, plateau
-// test past=3 / past_delta=1e-6) bounded by `maxiter`.
+// cppoptlib's conservative stopping tolerances (gradient norm 5e-6, plateau
+// test past=5 / past_delta=1e-10) bounded by `maxiter`. The default plateau
+// test (past=3, 1e-6) stops the joint step well before the atoms settle, and
+// far fewer frames then end with a certified solution.
 template <typename FuncT> auto make_iter_progress(int maxiter) {
   using S = FuncT::ScalarType;
   using StateT = cppoptlib::function::FunctionState<S, FuncT::Dimension>;
-  auto p = cppoptlib::solver::DefaultStoppingSolverProgress<FuncT, StateT>();
+  auto p =
+      cppoptlib::solver::ConservativeStoppingSolverProgress<FuncT, StateT>();
   p.num_iterations = static_cast<size_t>(maxiter);
   return p;
 }
@@ -139,11 +157,7 @@ struct CppOptLibSolver {
     if (a.size() == 0 || maxiter <= 0) {
       return;
     }
-    ConvexProblem<T, Model> prob;
-    prob.x_ptr = &x;
-    prob.acq_ptr = &acq;
-    prob.lam = regul;
-    prob.model_ptr = &model;
+    const ConvexProblem<T, Model> prob(x, acq, regul, model);
     cppoptlib::solver::Lbfgs<ConvexProblem<T, Model>, kLbfgsMemory, LS> solver(
         make_iter_progress<ConvexProblem<T, Model>>(maxiter));
     cppoptlib::function::FunctionState<T> state(a);
@@ -154,11 +168,7 @@ struct CppOptLibSolver {
     if (K == 0 || maxiter <= 0) {
       return;
     }
-    JointProblem<T, Model> prob;
-    prob.K = K;
-    prob.acq_ptr = &acq;
-    prob.lam = regul;
-    prob.model_ptr = &model;
+    const JointProblem<T, Model> prob(K, acq, regul, model);
     cppoptlib::solver::Lbfgs<JointProblem<T, Model>, kLbfgsMemory, LS> solver(
         make_iter_progress<JointProblem<T, Model>>(maxiter));
     cppoptlib::function::FunctionState<T> state(params);
@@ -182,6 +192,11 @@ struct CppOptLibBackend {
       "lbfgs_memory : must be 10 (fixed at compile time)\n";
   static constexpr double kDefaultTol = 1e-10;
   static constexpr bool kSupportsFloat32 = true;
+  static constexpr int kFixedLbfgsMemory = kLbfgsMemory;
+  static constexpr std::array<std::string_view, 2> kLineSearches{
+      "more_thuente",
+      "hager_zhang",
+  };
 
   struct Options {
     LineSearchKind line_search = LineSearchKind::MoreThuente;
@@ -271,7 +286,7 @@ PYBIND11_MODULE(_cpp_sfw, m) {
   m.def("render", &render, py::arg("a"), py::arg("x"), py::arg("N_out_y"),
         py::arg("N_out_x"), py::arg("gauche") = 0.0, py::arg("droit") = 1.0,
         py::arg("sigma") = 0.005, py::arg("dtype") = "float64",
-        "Render (a, x) through the forward operator (scatter + FFT\n"
-        "convolution with a Gaussian of width sigma) on an (N_out_y, N_out_x)\n"
+        "Render (a, x) through the forward operator (a Gaussian of width\n"
+        "sigma evaluated at each atom's position) on an (N_out_y, N_out_x)\n"
         "grid with even sides; x is (n, 2) [y, x] in position units.");
 }

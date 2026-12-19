@@ -21,6 +21,7 @@ wheels/
 # Dev validation
 fig/*
 !fig/reconstruction.png
+!fig/smlm-100.png
 !fig/reconstruction_rect.png
 graph/
 *.html
@@ -39,3 +40,5 @@ sfw4blasso/
 experiments/**.png
 experiments/**.json
 experiments/benchmark_modules/
+# Compiled from bench_fft_vs_eigen.cpp
+experiments/benchmark/bench_fft_vs_eigen

@@ -1,8 +1,8 @@
 """Type stubs for the Ceres backend extension (built from _cpp/cpp_sfw_ceres.cpp).
 
 Private: use sfw.create_runner(backend="ceres"). float64 only. Backend options
-(``**options``): ``lbfgs_memory``, ``line_search_interpolation`` ("CUBIC" |
-"QUADRATIC" | "BISECTION"), ``l1_abs`` (diagnostic).
+(``**options``): ``lbfgs_memory``, ``line_search`` ("CUBIC" | "QUADRATIC" |
+"BISECTION"), ``l1_abs`` (diagnostic).
 """
 
 from typing import Any
@@ -21,6 +21,10 @@ class SFWResult:
     stop_reason: str  # "certificate", "stalled" or "max_iter"
 
 fft_backend: str
+default_tol: float
+supports_float32: bool
+fixed_lbfgs_memory: int  # 0 when configurable
+line_searches: tuple[str, ...]
 
 def run_sfw(
     acquis: Any,
@@ -29,7 +33,7 @@ def run_sfw(
     gauche: float = 0.0,
     droit: float = 1.0,
     sigma: float = 0.02,
-    lbfgs_maxiter: int = 50,
+    lbfgs_maxiter: int = 200,
     tol: float = ...,
     merge_dist: float = -1.0,
     dtype: str = "float64",
@@ -43,7 +47,7 @@ def run_sfw_batch(
     gauche: float = 0.0,
     droit: float = 1.0,
     sigma: float = 0.02,
-    lbfgs_maxiter: int = 50,
+    lbfgs_maxiter: int = 200,
     tol: float = ...,
     merge_dist: float = -1.0,
     n_threads: int = 0,
@@ -58,7 +62,7 @@ def optimize_amplitudes(
     gauche: float = 0.0,
     droit: float = 1.0,
     sigma: float = 0.02,
-    lbfgs_maxiter: int = 50,
+    lbfgs_maxiter: int = 200,
     dtype: str = "float64",
     nonneg: bool = False,
     psf: Any = None,

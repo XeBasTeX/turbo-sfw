@@ -1,7 +1,7 @@
 """Field-dependent (FoV-varying) PSF demo via a per-patch Gaussian σ.
 
-JWST PSFs vary across the detector. We capture that *pragmatically* inside the
-Gaussian-only forward model: sample the effective σ across the field with
+JWST PSFs vary across the detector. This demo captures that with a Gaussian
+whose width changes across the field: sample the effective σ with
 ``stpsf`` (:func:`sfw.astro.build_sigma_map`, backed by a
 ``scipy.RegularGridInterpolator``), then run SFW patch-by-patch with the local σ
 (:func:`sfw.astro.run_field_dependent`). Compared against a single-σ run.
@@ -10,7 +10,7 @@ Requires the optional ``stpsf`` dependency; skips cleanly if it is missing.
 
 Usage
 -----
-    STPSF_PATH=$PWD/../stpsf-data uv run python examples/astro/field_dependent.py
+    uv run python examples/astro/field_dependent.py
 
 Note: a real pipeline maps image pixels to detector coordinates via the FITS
 WCS. This demo simply spreads the crop linearly across a detector region
@@ -26,20 +26,15 @@ import matplotlib
 
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
+from _common import DATA_DIR, even, require
 
 import sfw
 from sfw import astro
 
-_DATA = Path(__file__).resolve().parents[2].parent / "ops-astro/data"
-
-
-def _even(n: int) -> int:
-    return n if n % 2 == 0 else n - 1
-
 
 def main() -> None:
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("--image", type=Path, default=_DATA / "large_cutout_nohdr.fits")
+    p.add_argument("--image", type=Path, default=DATA_DIR / "large_cutout_nohdr.fits")
     p.add_argument("--filter", default="F444W")
     p.add_argument("--regul", type=float, default=8e-2)
     p.add_argument("--max-iter", type=int, default=300)
@@ -59,19 +54,20 @@ def main() -> None:
         "--out", type=Path, default=Path("reconstructions/field_dependent.png")
     )
     args = p.parse_args()
+    require(args.image)
 
     try:
         import stpsf  # noqa: F401
     except ImportError:
         print(
             "[!] stpsf not installed — this demo needs the field-dependent JWST "
-            "PSF. Install with `uv pip install -e '.[astro]'` and set STPSF_PATH "
-            "to the stpsf-data directory. Skipping."
+            "PSF. Install it with `uv sync --extra astro`; see "
+            "examples/astro/README.md for its reference data. Skipping."
         )
         return
 
     img = astro.load_fits_image(args.image, normalize=True)
-    Ny, Nx = _even(img.shape[0]), _even(img.shape[1])
+    Ny, Nx = even(img.shape[0]), even(img.shape[1])
     img = img[:Ny, :Nx]
     print(f"[+] {args.image.name}: {Ny}x{Nx}")
 
@@ -114,7 +110,7 @@ def main() -> None:
     res = run(img, args.regul)
     print(f"[+] Single-σ ({sig_center_px:.2f} px): {res.n_spikes} clumps")
 
-    # Plot. Field-dependent positions are in pixels; single-σ in [0,1].
+    # Plot in pixels, row 0 at the bottom (FITS convention).
     fig, axes = plt.subplots(1, 3, figsize=(16, 5.2))
     im = axes[0].imshow(sg, cmap="viridis", origin="lower")
     axes[0].set_title("σ across detector field (px)")
@@ -126,11 +122,11 @@ def main() -> None:
     axes[1].set_title(f"Field-dependent σ ({fr.n_spikes} clumps)")
 
     sfw.render.plot_overlay(
-        res.a,
-        res.x,
+        res,
         img,
         ax=axes[2],
         title=f"Single σ={sig_center_px:.2f}px ({res.n_spikes} clumps)",
+        origin="lower",
     )
     fig.tight_layout()
 

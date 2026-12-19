@@ -1,4 +1,4 @@
-"""Tests for ``sfw.Grid`` and the deprecated ``(Ny, Nx, gauche, droit, sigma)`` shim."""
+"""Tests for ``sfw.Grid`` and the factories that take one."""
 
 import numpy as np
 import pytest
@@ -28,7 +28,7 @@ class TestGrid:
         assert g.as_kwargs(64) == pytest.approx({"gauche": 0.0, "droit": 1.0})
 
     def test_sigma_from_px_matches_backend_convention(self):
-        """sigma uses range_x/Nx (build_psf), NOT the position pitch range_x/(Nx-1)."""
+        """sigma uses range_x/Nx (the PSF sampling), NOT the position pitch range_x/(Nx-1)."""
         g = Grid.unit(128)
         assert g.sigma_from_px(1.6, Nx=128) == pytest.approx(1.6 / 128)
         assert g.sigma_from_px(1.6, Nx=128) != pytest.approx(1.6 * g.pitch)
@@ -36,76 +36,20 @@ class TestGrid:
     def test_rejects_bad_geometry(self):
         with pytest.raises(ValueError, match="pitch"):
             Grid(origin=0.0, pitch=0.0)
-        with pytest.raises(ValueError, match="droit"):
+        with pytest.raises(ValueError, match="last"):
             Grid.from_bounds(1.0, 0.0, Nx=64)
         with pytest.raises(ValueError, match="Nx"):
             Grid.from_bounds(0.0, 1.0, Nx=1)
 
 
-def _frame(Ny=32, Nx=32):
-    yy, xx = np.mgrid[0:Ny, 0:Nx]
-    return np.exp(-((yy - 16) ** 2 + (xx - 12) ** 2) / (2 * 1.5**2))
-
-
-class TestLegacyShim:
-    def test_legacy_positional_still_works_and_warns(self):
-        acquis = _frame()
-        with pytest.warns(DeprecationWarning, match="deprecated"):
-            run = sfw.create_runner(32, 32, 0.0, 1.0, 0.05, max_iter=5)  # ty: ignore[invalid-argument-type]
-        assert run(acquis, 1e-3).n_spikes > 0
-
-    def test_loose_solver_keywords_warn_and_fold_into_options(self):
-        with pytest.warns(DeprecationWarning, match="SolverOptions"):
-            run = sfw.create_runner(Grid.unit(32), 0.05, lbfgs_maxiter=7)
-        assert run.options.lbfgs_maxiter == 7
-
-    def test_max_spikes_is_a_deprecated_alias_of_max_iter(self):
-        with pytest.warns(DeprecationWarning, match="max_iter"):
-            run = sfw.create_runner(Grid.unit(32), 0.05, max_spikes=3)
-        assert run.max_iter == 3
-
-    def test_grid_form_does_not_warn(self):
-        import warnings
-
-        with warnings.catch_warnings():
-            warnings.simplefilter("error", DeprecationWarning)
-            sfw.create_runner(Grid.unit(32), 0.05)
-            sfw.create_runner(grid=Grid.unit(32), psf=sfw.GaussianPSF(1.5))
-            sfw.create_amplitude_optimizer(Grid.unit(32), 0.05)
-
-    def test_legacy_and_grid_agree(self):
-        """The shim must reproduce the old domain exactly."""
-        acquis = _frame()
-        with pytest.warns(DeprecationWarning):
-            old = sfw.create_runner(32, 32, 0.0, 1.0, 0.05, max_iter=8)  # ty: ignore[invalid-argument-type]
-        new = sfw.create_runner(Grid.unit(32), 0.05, max_iter=8)
-        r_old, r_new = old(acquis, 1e-3), new(acquis, 1e-3)
-        assert r_old.n_spikes == r_new.n_spikes
-        assert np.allclose(r_old.positions, r_new.positions)
-
-    def test_amplitude_optimizer_legacy_and_grid_agree(self):
-        acquis = _frame()
-        x = np.array([[16.0 / 31, 12.0 / 31]])
-        with pytest.warns(DeprecationWarning):
-            old = sfw.create_amplitude_optimizer(32, 32, 0.0, 1.0, 0.05)  # ty: ignore[invalid-argument-type]
-        new = sfw.create_amplitude_optimizer(Grid.unit(32), 0.05)
-        assert np.allclose(old(acquis, x, 1e-4)[0], new(acquis, x, 1e-4)[0])
+class TestFactoryArguments:
+    def test_keyword_grid_and_psf(self):
+        sfw.create_runner(grid=Grid.unit(32), psf=sfw.GaussianPSF(1.5))
+        sfw.create_amplitude_optimizer(Grid.unit(32), 0.05)
 
     def test_rejects_non_grid_first_arg(self):
-        with pytest.raises(TypeError, match=r"expects \(grid, psf\)"):
+        with pytest.raises(TypeError, match="sfw.Grid"):
             sfw.create_runner("nope", 0.05)  # ty: ignore[invalid-argument-type]
-
-    def test_rejects_missing_psf(self):
-        with pytest.raises(TypeError, match="psf"):
-            sfw.create_runner(Grid.unit(32))
-
-    def test_rejects_too_many_positionals(self):
-        with pytest.raises(TypeError, match="2 positional"):
-            sfw.create_runner(Grid.unit(32), 0.05, 3)
-
-    def test_rejects_unknown_keyword(self):
-        with pytest.raises(TypeError, match="unexpected keyword"):
-            sfw.create_runner(Grid.unit(32), 0.05, sigmaa=0.02)
 
 
 class TestGridDrivesFrameWidth:
@@ -175,9 +119,8 @@ class TestScaleInvariance:
     def test_convex_step_is_scale_invariant(self):
         """Positions fixed -> no joint step -> invariant to the domain scale.
 
-        Not bit-exact: ``build_psf`` evaluates exp(-(tci^2+tcj^2)/2*sigma^2) with
-        numerator and denominator both scaling with the domain, so the ratio is
-        mathematically identical but rounds differently. Agreement is at the
+        Not bit-exact: the PSF width in pixels, sigma * Nx / range_x, is
+        mathematically independent of the domain scale but rounds differently. Agreement is at the
         1e-9 level, i.e. PSF-construction rounding, not algorithmic drift.
         """
         mod = pytest.importorskip("sfw._cpp_sfw")

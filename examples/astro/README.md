@@ -7,16 +7,22 @@ These scripts port the `ops-astro` JWST notebooks, which used the torch
 ## Setup
 
 ```bash
-uv pip install -e '.[astro]'          # adds stpsf, astropy and matplotlib
-export STPSF_PATH=$PWD/../stpsf-data  # reference data stpsf needs for JWST PSFs
+uv sync --extra astro  # adds stpsf, astropy and matplotlib
 ```
 
-FITS loading works with the base install, since `photutils` brings in
-`astropy`. Only the scripts that generate a JWST PSF need the `astro` extra and
-`STPSF_PATH`.
+The scripts that generate a JWST PSF also need stpsf's reference data, in the
+version that matches the installed stpsf (see the [stpsf installation
+guide](https://stpsf.readthedocs.io/en/stable/installation.html)). stpsf looks
+in `~/data/stpsf-data` by default; set `STPSF_PATH` only if the data is
+elsewhere. An out-of-date copy makes stpsf print a "reference files" banner
+and the script stops.
 
-The scripts read images from `../ops-astro/data/` by default; pass `--image`
-to use another file.
+FITS loading works with the base install, since `photutils` brings in
+`astropy`.
+
+The scripts read images from the separate `ops-astro` checkout: the directory
+in `SFW_ASTRO_DATA` if set, otherwise `../ops-astro/data/` next to this repo.
+Pass `--image` to use another file.
 
 ## Scripts
 
@@ -30,12 +36,16 @@ to use another file.
 | `compare_psf_modes.py` | | Solves one image with a Gaussian, with one JWST stamp, and with a stamp that varies across the field (`run_field_dependent(psf_fn=...)`), and plots detections and residuals. |
 
 ```bash
-uv run python examples/astro/clump_reconstruction.py
-uv run python examples/astro/compare_psf.py
-uv run python examples/astro/field_dependent.py
+uv run python examples/astro/clump_reconstruction.py  # ~1 s
+uv run python examples/astro/compare_psf.py           # ~6 s
+uv run python examples/astro/bench_custom_psf.py      # ~10 s
+uv run python examples/astro/compare_psf_modes.py     # ~20 s
+uv run python examples/astro/compare_fov.py           # ~30 s
+uv run python examples/astro/field_dependent.py       # ~70 s
 ```
 
-Figures are written to `reconstructions/`.
+Run them from the repository root. Times are for an Apple M2 Max, most of it
+spent generating JWST PSFs. Figures are written to `reconstructions/`.
 
 ## PSF choices
 

@@ -31,13 +31,13 @@ backend is in scope. For new scripts or non-trivial code changes, run the
 affected code path as well. Use targeted tests during development, for example:
 
 ```bash
-uv run pytest tests/test_cpp_backends.py::TestOneSpike::test_recovers_ground_truth_position
+uv run pytest tests/test_cpp_backends.py::TestTwoSpikes::test_finds_both
 ```
 
 Quickstart entry points:
 
 ```bash
-uv run python main.py
+uv run python examples/quickstart.py
 uv run sfw-reconstruct stack.tif -o out.npz
 ```
 
@@ -57,10 +57,14 @@ uv run sfw-reconstruct stack.tif -o out.npz
   `SolverOptions` (backend-agnostic tuning), and the v0.1 deprecation shims.
 - `src/sfw/result.py`: `Reconstruction`, the backend-independent result type.
 - `src/sfw/grid.py`: `Grid`, the coordinate system and pixel conversions.
+- `src/sfw/_model.py`: NumPy mirror of the C++ forward model (analytic
+  Gaussian, cubic B-spline for custom kernels), used by `astro` and the `λ`
+  estimators. Keep it in step with `_cpp/forward_model.hpp`.
 - `src/sfw/astro.py`: FITS/JWST utilities and pure-NumPy forward models used
   as reconstruction test ground truth.
-- `src/sfw/psf.py`, `background.py`, and `render.py`: PSF models
-  (`GaussianPSF`, `KernelPSF`) and estimation, background estimation, and
+- `src/sfw/psf.py`, `background.py`, `regularization.py`, and `render.py`: PSF
+  models (`GaussianPSF`, `KernelPSF`) and estimation, background estimation,
+  data-driven `λ` selection (`estimate_lambda`, `estimate_lambda_scale`), and
   rendering utilities.
 - `src/sfw/pipeline.py`: stack reconstruction (background subtraction,
   per-frame regularisation, batching), shared by the CLI and Napari plugin.

@@ -83,6 +83,7 @@ def test_widget_instantiates(qapp):
     # Section labels and helper buttons should be present.
     children_text = [getattr(c, "text", getattr(c, "value", "")) for c in widget]
     assert any("Estimate σ" in str(t) for t in children_text), children_text
+    assert any("Estimate λ" in str(t) for t in children_text), children_text
     assert any("Preview" in str(t) for t in children_text), children_text
     assert any("Re-render" in str(t) for t in children_text), children_text
     assert sum("──" in str(t) for t in children_text) == 3, children_text
@@ -95,8 +96,8 @@ def test_widget_returns_image_layers():
     layer = Image(_synth_stack(), name="synth")
     result, n_ticks, phases = _reconstruct_synth(layer)
 
-    # Phase markers (2) + solve ticks (N) + render ticks (N) = 2N + 2.
-    assert n_ticks == 2 * 2 + 2
+    # Two phase markers and one solve tick per frame.
+    assert n_ticks == 2 + 2
     # Two phase descriptions get yielded as strings before the per-frame ticks.
     assert phases == [
         "Running SFW solver",
@@ -169,14 +170,21 @@ def test_rerender_uses_cached_results():
     assert len(solved) == 1 and len(solved[0]) == 2
     assert all(isinstance(r, sfw.Reconstruction) for r in solved[0])
 
-    # Re-rendering yields ticks only for the render path (one phase marker +
-    # one per frame).
     result2, n_ticks, phases = _drain(rerender(layer, solved[0], 1.5, 4, 4.0))
-    assert n_ticks == 2 + 1
+    assert n_ticks == 1
     assert phases == ["Rendering frames"]
     (frames2, _, _), (sum2, _, _) = result2
     assert frames2.shape == (2, 32 * 4, 32 * 4)
     assert sum2.shape == (32 * 4, 32 * 4)
+
+    # Changing sharpness alone changes the raster while preserving its flux.
+    sharper, _, _ = _drain(rerender(layer, solved[0], 1.5, 2, 8.0))
+    sharper_frames = sharper[0][0]
+    assert not np.array_equal(sharper_frames, orig_frames)
+    np.testing.assert_allclose(
+        sharper_frames.sum(axis=(1, 2)), orig_frames.sum(axis=(1, 2)), rtol=1e-6
+    )
+    np.testing.assert_array_equal(sharper[1][0], sharper_frames.sum(axis=0))
 
 
 def test_widget_keeps_state_per_instance(qapp):
@@ -213,23 +221,26 @@ def test_backend_choice_reflects_ceres_availability(qapp, monkeypatch, ceres_ava
 
 
 def test_widget_propagates_source_transform():
-    """Output layers must carry the source layer's scale/translate so overlays align."""
+    """Overlay coordinates follow the complete source transform."""
     from napari.layers import Image
 
     layer = Image(_synth_stack(), name="synth")
-    # Time scale 2.0, spatial scale 0.5 each, with a non-zero spatial translate.
-    layer.scale = np.array([2.0, 0.5, 0.5])
-    layer.translate = (0.0, 10.0, 20.0)
+    layer.scale = np.array([2.0, 0.5, 0.7])
+    layer.translate = (3.0, 10.0, 20.0)
+    layer.rotate = np.array([20.0, 0.0, 0.0])
+    layer.affine = np.array([[1, 0, 0, 0], [0, 1, 0.2, 4], [0, 0, 1, -2], [0, 0, 0, 1]])
 
-    result, _, _ = _reconstruct_synth(layer)
-    (_, frames_attrs, _), (_, sum_attrs, _) = result
-
-    # One source pixel spans (N*q - 1)/(N - 1) render pixels (N=32, q=2).
-    step = 0.5 * 31 / 63
-    assert frames_attrs["scale"] == pytest.approx((2.0, step, step))
-    assert frames_attrs["translate"] == (0.0, 10.0, 20.0)
-    assert sum_attrs["scale"] == pytest.approx((step, step))
-    assert sum_attrs["translate"] == (10.0, 20.0)
+    (frames, summed), _, _ = _reconstruct_synth(layer)
+    frames_layer = Image(frames[0], **frames[1])
+    sum_layer = Image(summed[0], **summed[1])
+    step = 31 / 63
+    assert frames_layer.data_to_world((1, 12, 24)) == pytest.approx(
+        layer.data_to_world((1, 12 * step, 24 * step))
+    )
+    assert sum_layer.data_to_world((12, 24)) == pytest.approx(
+        layer.data_to_world((0, 12 * step, 24 * step))[-2:]
+    )
+    assert frames_layer.colormap.name == sum_layer.colormap.name == "gray"
 
 
 @pytest.mark.parametrize(("Ny", "Nx"), [(32, 32), (24, 40)])
@@ -256,7 +267,79 @@ def test_rendered_atom_overlays_its_source_pixel(Ny, Nx, q):
     layers, _, _ = _drain(rerender(layer, [result], 1.5, q, 8.0))
     data, attrs, _ = layers[0]
     peak = np.array(np.unravel_index(np.argmax(data[0]), data[0].shape))
-    world = np.array(attrs["translate"][1:]) + peak * np.array(attrs["scale"][1:])
+    world = np.array(Image(data, **attrs).data_to_world((0, *peak)))[-2:]
     expected = np.array(layer.translate[1:]) + np.array([src_r, src_c]) * 0.7
     # Within one render pixel (argmax quantisation).
-    assert np.all(np.abs(world - expected) <= np.array(attrs["scale"][1:]))
+    assert np.all(np.abs(world - expected) <= np.diag(attrs["affine"])[1:3])
+
+
+def test_estimate_lambda_button_updates_lambda_scale(qapp, qtbot):
+    from napari.layers import Image
+
+    from sfw._napari._widget import reconstruct_widget
+
+    widget = reconstruct_widget()
+    layer = Image(_synth_stack(n_frames=2), name="synth")
+    widget["image"].choices = (layer,)
+    widget["image"].value = layer
+    widget["sigma_px"].value = 1.5
+    widget["lambda_scale"].value = 50.0
+    widget._estimate_lambda()
+    qtbot.waitUntil(lambda: not widget.busy, timeout=30000)
+    assert 0.1 < float(widget["lambda_scale"].value) < 10.0
+
+
+def test_estimate_lambda_runs_in_a_worker(qapp, qtbot):
+    from napari.layers import Image
+
+    from sfw._napari._widget import ReconstructWidget
+
+    widget = ReconstructWidget()
+    layer = Image(_synth_stack(), name="synth")
+    widget["image"].choices = (layer,)
+    widget["image"].value = layer
+    widget["lambda_scale"].value = 100.0
+    widget._estimate_lambda()
+    worker = widget._worker
+    assert widget.busy  # returned before the estimate finished
+    widget()  # Reconstruct must neither start nor cancel anything meanwhile
+    assert widget._worker is worker
+    qtbot.waitUntil(lambda: not widget.busy, timeout=30000)
+    assert widget["lambda_scale"].value < 100.0
+
+
+def test_widget_reuses_layers_and_projects_on_demand(qapp, qtbot, monkeypatch):
+    from napari.components import ViewerModel
+    from napari.layers import Image
+
+    from sfw._napari._widget import ReconstructWidget
+
+    viewer = ViewerModel()
+    source = viewer.add_image(_synth_stack(), name="synth")
+    assert isinstance(source, Image)
+    monkeypatch.setattr("napari.viewer.current_viewer", lambda: viewer)
+    widget = ReconstructWidget()
+    widget._reconstruct(source, n_frames=2, q=2)
+    qtbot.waitUntil(lambda: not widget.busy, timeout=10000)
+    assert len(viewer.layers) == 2
+    frames = viewer.layers[1]
+    frames.opacity = 0.6
+
+    widget._show_sum()
+    qtbot.waitUntil(lambda: not widget.busy, timeout=10000)
+    projection = viewer.layers[2]
+    assert projection.visible
+
+    widget["q"].value = 4
+    widget._rerender()
+    qtbot.waitUntil(lambda: not widget.busy, timeout=10000)
+    assert viewer.layers[1] is frames
+    assert viewer.layers[2] is projection
+    assert frames.opacity == 0.6
+    assert frames.data.shape == (2, 128, 128)
+    np.testing.assert_array_equal(projection.data, frames.data.sum(axis=0))
+
+    projection.visible = False
+    widget._rerender()
+    qtbot.waitUntil(lambda: not widget.busy, timeout=10000)
+    assert len(viewer.layers) == 2

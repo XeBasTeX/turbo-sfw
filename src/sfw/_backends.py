@@ -11,8 +11,10 @@ from __future__ import annotations
 
 import importlib.util
 from types import ModuleType
+from typing import Literal, get_args
 
-BACKENDS = ("cpp", "ceres")
+Backend = Literal["cpp", "ceres"]
+BACKENDS: tuple[str, ...] = get_args(Backend)
 
 
 def ceres_available() -> bool:

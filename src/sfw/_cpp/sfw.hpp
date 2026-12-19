@@ -13,6 +13,7 @@
 #include <chrono>
 #include <cmath>
 #include <concepts>
+#include <cstddef>
 #include <numeric>
 #include <stdexcept>
 #include <string>
@@ -27,10 +28,13 @@ struct SFWConfig {
   int n_iter = 10;
   double regul = 1e-3;
   double sigma = 0.02;
-  int lbfgs_maxiter = 50;
+  int lbfgs_maxiter = 200;
   double tol = 1e-10;
   double merge_dist = -1.0;
+  // Diagnostic only: false replaces |a| by a in the penalty, which is not a
+  // valid regulariser. Honoured by the Ceres backend.
   bool l1_abs = true;
+  bool adaptive_seed = true;
 
   void validate(bool allow_zero_regul = false) const {
     if (!std::isfinite(sigma) || !(sigma > 0.0)) {
@@ -42,11 +46,17 @@ struct SFWConfig {
                                       ? "regul must be finite and >= 0"
                                       : "regul must be finite and > 0");
     }
-    if (n_iter < 0 || lbfgs_maxiter < 0 || !std::isfinite(tol) || tol < 0.0 ||
-        !std::isfinite(merge_dist)) {
-      throw std::invalid_argument(
-          "nIter/lbfgs_maxiter must be non-negative, tol must be finite and "
-          ">= 0, and merge_dist must be finite");
+    if (n_iter < 0) {
+      throw std::invalid_argument("n_iter must be >= 0");
+    }
+    if (lbfgs_maxiter < 0) {
+      throw std::invalid_argument("lbfgs_maxiter must be >= 0");
+    }
+    if (!std::isfinite(tol) || tol < 0.0) {
+      throw std::invalid_argument("tol must be finite and >= 0");
+    }
+    if (!std::isfinite(merge_dist)) {
+      throw std::invalid_argument("merge_dist must be finite");
     }
   }
 };
@@ -153,11 +163,53 @@ optimize_amplitudes_loop(const PosMat<T> &x, const Mat<T> &acq, Model &model,
   return {std::move(a), static_cast<double>(loss)};
 }
 
+// Exact nonnegative line minimizer with the existing measure fixed.
+template <std::floating_point T, ForwardOperator<T> Op>
+[[nodiscard]] T insertion_amplitude(const Op &model, const SFWConfig &cfg,
+                                    double peak, Eigen::Index row,
+                                    Eigen::Index col) {
+  if (!cfg.adaptive_seed) {
+    return T(1);
+  }
+  const T curvature =
+      model.stamp_squared_norm(static_cast<int>(row), static_cast<int>(col));
+  return curvature > T(0) ? static_cast<T>(cfg.regul * (peak - 1.0) / curvature)
+                          : T(0);
+}
+
+// ── Candidate insertion ─────────────────────────────────────────────────────
+
+// Sub-pixel offset (in [-0.5, 0.5] pixel per axis) of the maximum of `eta`
+// around its peak element (r, c): the vertex of a parabola through the peak
+// and its two neighbours on each axis, 0 on the array border or where the
+// samples are not strictly concave.
+//
+// Starting the joint step there rather than on the peak pixel lets more
+// frames end with a certified solution.
+template <std::floating_point T>
+[[nodiscard]] std::pair<double, double>
+subpixel_offset(const Mat<T> &eta, Eigen::Index r, Eigen::Index c) {
+  const auto vertex = [](double lo, double mid, double hi) {
+    const double curv = lo - (2.0 * mid) + hi;
+    return curv < 0.0 ? std::clamp(0.5 * (lo - hi) / curv, -0.5, 0.5) : 0.0;
+  };
+  const auto at = [&](Eigen::Index i, Eigen::Index j) {
+    return static_cast<double>(eta(i, j));
+  };
+  const double dr = (r > 0 && r + 1 < eta.rows())
+                        ? vertex(at(r - 1, c), at(r, c), at(r + 1, c))
+                        : 0.0;
+  const double dc = (c > 0 && c + 1 < eta.cols())
+                        ? vertex(at(r, c - 1), at(r, c), at(r, c + 1))
+                        : 0.0;
+  return {dr, dc};
+}
+
 // ── SFW outer loop ──────────────────────────────────────────────────────────
 //
 // Stopping (Denoyelle et al. 2019, Remark 8 — signed certificate):
 //   "certificate"  max eta <= 1
-//   "stalled"      new atom repeats the previous iteration's pixel
+//   "stalled"      peak repeats with no further recovery
 //   "max_iter"     n_iter reached
 
 template <std::floating_point T, ForwardOperator<T> Op, InnerSolver<T> Solver>
@@ -180,7 +232,15 @@ template <std::floating_point T, ForwardOperator<T> Op, InnerSolver<T> Solver>
   Mat<T> residual(grid.ny, grid.nx);
   Vec<T> params;
 
-  std::string stop_reason = "max_iter";
+  // BLASSO objective 0.5 * ||y - phi||^2 + regul * ||a||_1 for a residual.
+  const auto objective = [&](const auto &res) {
+    return static_cast<double>(
+        (T(0.5) * res.squaredNorm()) +
+        (static_cast<T>(cfg.regul) * atoms.a.cwiseAbs().sum()));
+  };
+
+  StopReason stop_reason = StopReason::MaxIter;
+  bool retried = false;
   Eigen::Index prev_ri = -1;
   Eigen::Index prev_ci = -1;
 
@@ -196,27 +256,41 @@ template <std::floating_point T, ForwardOperator<T> Op, InnerSolver<T> Solver>
     ri -= model.margin().y;
     ci -= model.margin().x;
     const bool certified = max_val <= 1.0;
-    if (certified || (ri == prev_ri && ci == prev_ci)) {
-      stop_reason = certified ? "certificate" : "stalled";
-      energy_hist.push_back(static_cast<double>(
-          (T(0.5) * residual.squaredNorm()) +
-          (static_cast<T>(cfg.regul) * atoms.a.cwiseAbs().sum())));
+    const bool repeated = iter > 0 && ri == prev_ri && ci == prev_ci;
+    if (certified || (repeated && (!cfg.adaptive_seed || retried))) {
+      stop_reason = certified ? StopReason::Certificate : StopReason::Stalled;
+      energy_hist.push_back(objective(residual));
       break;
+    }
+    // A retry can move the peak and then cycle back. Allow one per frame
+    // and reject any subsequent step that increases the objective.
+    retried = retried || repeated;
+    AtomSet<T> previous;
+    if (retried) {
+      previous = atoms;
     }
     prev_ri = ri;
     prev_ci = ci;
 
-    // 2. Append new Dirac candidate at peak pixel
-    const auto [py, px] = grid.peak_pixel_to_phys(ri, ci);
-    atoms.push(T(1), static_cast<T>(py), static_cast<T>(px));
+    // 2. Append a new Dirac candidate at the certificate's sub-pixel peak.
+    const auto [dr, dc] =
+        subpixel_offset<T>(eta, ri + model.margin().y, ci + model.margin().x);
+    const auto [py, px] = grid.pixel_to_phys(static_cast<double>(ri) + dr,
+                                             static_cast<double>(ci) + dc);
+    const T seed = insertion_amplitude<T>(model, cfg, max_val, ri, ci);
+    atoms.push(seed, static_cast<T>(py), static_cast<T>(px));
 
-    // 3. Convex step: optimise amplitudes with positions fixed
-    solver.solve_convex(atoms.a, atoms.x);
+    // On a repeated peak, keep the exact coordinate step for one pass.
+    // The full refit can otherwise immediately discard a weak insertion.
+    if (!repeated) {
+      // 3. Convex step: optimise amplitudes with positions fixed
+      solver.solve_convex(atoms.a, atoms.x);
 
-    // 4. Joint step: optimise amplitudes and unit-normalised positions
-    atoms.pack_unit(params, grid);
-    solver.solve_joint(params, atoms.size());
-    atoms.unpack_unit(params, grid, model.margin());
+      // 4. Joint step: optimise amplitudes and unit-normalised positions
+      atoms.pack_unit(params, grid);
+      solver.solve_joint(params, atoms.size());
+      atoms.unpack_unit(params, grid, model.margin());
+    }
 
     // Project amplitudes to non-negative, then prune & merge near-duplicates.
     atoms.clamp_nonneg();
@@ -229,9 +303,14 @@ template <std::floating_point T, ForwardOperator<T> Op, InnerSolver<T> Solver>
     } else {
       fwd = model.phi_fwd(atoms);
     }
-    energy_hist.push_back(static_cast<double>(
-        (T(0.5) * (acq - fwd).squaredNorm()) +
-        (static_cast<T>(cfg.regul) * atoms.a.cwiseAbs().sum())));
+    const double energy = objective(acq - fwd);
+    if (retried && energy > energy_hist.back()) {
+      atoms = std::move(previous);
+      stop_reason = StopReason::Stalled;
+      energy_hist.push_back(energy_hist.back());
+      break;
+    }
+    energy_hist.push_back(energy);
   }
 
   const double rt =
@@ -248,7 +327,7 @@ template <std::floating_point T, ForwardOperator<T> Op, InnerSolver<T> Solver>
       .energy = std::move(energy_hist),
       .max_eta = max_val,
       .runtime = rt,
-      .stop_reason = std::move(stop_reason),
+      .stop_reason = stop_reason,
   };
 }
 

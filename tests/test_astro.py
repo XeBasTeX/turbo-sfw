@@ -26,11 +26,6 @@ def test_fit_gaussian_sigma_recovers_known_sigma():
     assert abs(sigma_fit - sigma_true) / sigma_true < 0.05
 
 
-def test_sigma_px_to_norm():
-    with pytest.warns(DeprecationWarning, match="GaussianPSF"):
-        assert astro.sigma_px_to_norm(5.0, 100) == pytest.approx(0.05)
-
-
 def test_load_fits_image_roundtrip(tmp_path):
     from astropy.io import fits
 
@@ -147,8 +142,7 @@ def test_run_field_dependent_tiling_and_sigma_assignment():
         centers,
         Ny,
         Nx,
-        gauche=0.0,
-        droit=float(Nx),
+        grid=sfw.Grid.from_bounds(0.0, float(Nx), Nx),
         sigma=1.5,
     )
 

@@ -7,8 +7,10 @@
 // Ceres GradientProblem only supports double precision (float64-only).
 //
 // Ceres solver configuration rationale (from gradient_problem_solver.h):
-//   - function_tolerance / parameter_tolerance / gradient_tolerance: Ceres
-//     defaults (1e-6, 1e-8, 1e-10).
+//   - function_tolerance = 1e-8: the Ceres default (1e-6, a relative cost
+//     change) ends the joint step before the atoms settle, leaving a
+//     certificate above 1 and, on some platforms, a spurious extra atom.
+//   - parameter_tolerance / gradient_tolerance: Ceres defaults (1e-8, 1e-10).
 //   - use_approximate_eigenvalue_bfgs_scaling = false (Ceres default): better
 //     when parameter sensitivities vary (amplitudes vs. positions).
 //   - line_search_interpolation_type = CUBIC (Ceres default): clean on real
@@ -20,8 +22,8 @@
 
 #include <ceres/ceres.h>
 
+#include <array>
 #include <concepts>
-#include <memory>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -34,47 +36,58 @@ namespace {
 
 template <sfw::PenaltyPolicy<double> Penalty,
           sfw::ForwardOperator<double> Model>
-struct ConvexFunction final : ceres::FirstOrderFunction {
-  const sfw::PosMat<double> *x_ptr = nullptr;
-  const sfw::Mat<double> *acq_ptr = nullptr;
-  double lam = 0.0;
-  Model *model_ptr = nullptr;
-  int K = 0;
+class ConvexFunction final : public ceres::FirstOrderFunction {
+public:
+  ConvexFunction(const sfw::PosMat<double> &x, const sfw::Mat<double> &acq,
+                 double lam, Model &model)
+      : x_(x), acq_(acq), lam_(lam), model_(model),
+        K_(static_cast<int>(x.rows())) {}
 
   [[nodiscard]] int NumParameters() const override {
-    return K;
+    return K_;
   }
 
   bool Evaluate(const double *parameters, double *cost,
                 double *gradient) const override {
-    const Eigen::Map<const sfw::Vec<double>> a(parameters, K);
-    *cost = sfw::eval_convex_objective<double, Penalty>(
-        a, *x_ptr, *acq_ptr, lam, *model_ptr, gradient);
+    const Eigen::Map<const sfw::Vec<double>> a(parameters, K_);
+    *cost = sfw::eval_convex_objective<double, Penalty>(a, x_, acq_, lam_,
+                                                        model_, gradient);
     return true;
   }
+
+private:
+  const sfw::PosMat<double> &x_;
+  const sfw::Mat<double> &acq_;
+  double lam_;
+  Model &model_;
+  int K_;
 };
 
 template <sfw::PenaltyPolicy<double> Penalty,
           sfw::ForwardOperator<double> Model>
-struct JointFunction final : ceres::FirstOrderFunction {
-  int K = 0;
-  const sfw::Mat<double> *acq_ptr = nullptr;
-  double lam = 0.0;
-  Model *model_ptr = nullptr;
+class JointFunction final : public ceres::FirstOrderFunction {
+public:
+  JointFunction(Eigen::Index K, const sfw::Mat<double> &acq, double lam,
+                Model &model)
+      : K_(K), acq_(acq), lam_(lam), model_(model) {}
 
   [[nodiscard]] int NumParameters() const override {
-    return 3 * K;
+    return static_cast<int>(3 * K_);
   }
 
   bool Evaluate(const double *parameters, double *cost,
                 double *gradient) const override {
-    const Eigen::Index parameter_count = static_cast<Eigen::Index>(3) * K;
-    const Eigen::Map<const sfw::Vec<double>> params(parameters,
-                                                    parameter_count);
-    *cost = sfw::eval_joint_objective<double, Penalty>(params, K, *acq_ptr, lam,
-                                                       *model_ptr, gradient);
+    const Eigen::Map<const sfw::Vec<double>> params(parameters, 3 * K_);
+    *cost = sfw::eval_joint_objective<double, Penalty>(params, K_, acq_, lam_,
+                                                       model_, gradient);
     return true;
   }
+
+private:
+  Eigen::Index K_;
+  const sfw::Mat<double> &acq_;
+  double lam_;
+  Model &model_;
 };
 
 // ── Ceres option helpers ────────────────────────────────────────────────────
@@ -92,7 +105,7 @@ parse_interp(std::string_view name) {
     return ceres::CUBIC;
   }
   throw std::invalid_argument(
-      "line_search_interpolation must be BISECTION, QUADRATIC, or CUBIC");
+      "line_search must be BISECTION, QUADRATIC, or CUBIC");
 }
 
 [[nodiscard]] ceres::GradientProblemSolver::Options
@@ -107,6 +120,7 @@ make_ceres_options(int maxiter, int lbfgs_memory,
   opts.line_search_interpolation_type = interp;
   opts.max_lbfgs_rank = lbfgs_memory;
   opts.max_num_iterations = maxiter;
+  opts.function_tolerance = 1e-8;
   opts.logging_type = ceres::SILENT;
   opts.minimizer_progress_to_stdout = false;
   // Ceres discards all progress when a solve ends in FAILURE (e.g. a line
@@ -137,13 +151,9 @@ template <sfw::ForwardOperator<double> Model> struct CeresSolver {
     }
     sfw::dispatch_penalty<double>(l1_abs, [&](auto penalty) {
       using Penalty = decltype(penalty);
-      auto fn = std::make_unique<ConvexFunction<Penalty, Model>>();
-      fn->x_ptr = &x;
-      fn->acq_ptr = &acq;
-      fn->lam = regul;
-      fn->model_ptr = &model;
-      fn->K = static_cast<int>(a.size());
-      const ceres::GradientProblem problem(fn.release());
+      // GradientProblem takes ownership of the function.
+      const ceres::GradientProblem problem(
+          new ConvexFunction<Penalty, Model>(x, acq, regul, model));
       ceres::GradientProblemSolver::Summary summary;
       ceres::Solve(opts, problem, a.data(), &summary);
     });
@@ -155,12 +165,9 @@ template <sfw::ForwardOperator<double> Model> struct CeresSolver {
     }
     sfw::dispatch_penalty<double>(l1_abs, [&](auto penalty) {
       using Penalty = decltype(penalty);
-      auto fn = std::make_unique<JointFunction<Penalty, Model>>();
-      fn->K = static_cast<int>(K);
-      fn->acq_ptr = &acq;
-      fn->lam = regul;
-      fn->model_ptr = &model;
-      const ceres::GradientProblem problem(fn.release());
+      // GradientProblem takes ownership of the function.
+      const ceres::GradientProblem problem(
+          new JointFunction<Penalty, Model>(K, acq, regul, model));
       ceres::GradientProblemSolver::Summary summary;
       ceres::Solve(opts, problem, params.data(), &summary);
     });
@@ -175,13 +182,19 @@ struct CeresBackend {
   static constexpr std::string_view kModuleDoc =
       "Sliding Frank-Wolfe with Ceres L-BFGS (float64 only).";
   static constexpr std::string_view kOptionsDoc =
-      "lbfgs_memory              : L-BFGS history length (default 10)\n"
-      "line_search_interpolation : Wolfe step interpolation, 'CUBIC'\n"
-      "                            (default), 'QUADRATIC' or 'BISECTION'\n"
-      "l1_abs                    : diagnostic; False replaces |a| by a in\n"
-      "                            the penalty (not a valid regulariser)\n";
+      "lbfgs_memory : L-BFGS history length (default 10)\n"
+      "line_search  : Wolfe step interpolation, 'CUBIC' (default),\n"
+      "               'QUADRATIC' or 'BISECTION'\n"
+      "l1_abs       : diagnostic; False replaces |a| by a in the penalty\n"
+      "               (not a valid regulariser)\n";
   static constexpr double kDefaultTol = 1e-5;
   static constexpr bool kSupportsFloat32 = false;
+  static constexpr int kFixedLbfgsMemory = 0; // configurable
+  static constexpr std::array<std::string_view, 3> kLineSearches{
+      "cubic",
+      "quadratic",
+      "bisection",
+  };
 
   struct Options {
     ceres::GradientProblemSolver::Options solver;
@@ -189,8 +202,9 @@ struct CeresBackend {
 
   static Options parse(sfw::pybind::OptionReader &reader, sfw::SFWConfig &cfg) {
     const int memory = reader.take<int>("lbfgs_memory", 10);
-    const auto interp = parse_interp(
-        reader.take<std::string>("line_search_interpolation", "CUBIC"));
+    // `line_search` is the name both backends share.
+    const auto interp =
+        parse_interp(reader.take<std::string>("line_search", "CUBIC"));
     cfg.l1_abs = reader.take<bool>("l1_abs", true);
     return {.solver = make_ceres_options(cfg.lbfgs_maxiter, memory, interp)};
   }

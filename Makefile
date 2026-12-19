@@ -34,7 +34,7 @@ CPP_FORMAT_SOURCES := $(CPP_NON_CERES) $(CPP_CERES) $(wildcard $(CPP_DIR)/*.hpp)
 
 .PHONY: help format format-cpp format-cpp-check lint tidy tidy-ceres tidy-all \
         tidy-fix tidy-fix-ceres tidy-fix-all clang-tools-configure test test-all \
-        build clean copy copy-dry-run
+        napari build clean copy copy-dry-run
 
 help:
 	@echo "Targets:"
@@ -49,11 +49,15 @@ help:
 	@echo "  tidy-fix-all — apply clang-tidy fixes to both backends (CAREFUL)"
 	@echo "  test      — fast pytest suite (excludes GUI and slow integration tests)"
 	@echo "  test-all  — complete pytest suite, including GUI and slow integration tests"
+	@echo "  napari    — open the EPFL stack and SFW Reconstruction widget"
 	@echo "  build     — rebuild both C++ extensions (editable install)"
 	@echo "  clean     — remove built .so files and CMake build dir"
 	@echo "  copy-dry-run — preview the public repo sync, including deletions"
 	@echo "  copy      — sync source tree to the public og-smlm repo"
 	@echo "              (override PUBLIC_DIR= / PUBLIC_REPO=)"
+
+napari:
+	uv run --extra napari python examples/napari_real_data.py
 
 format:
 	uv run --with ruff ruff format .
@@ -106,7 +110,7 @@ test-all:
 	KMP_DUPLICATE_LIB_OK=TRUE uv run --extra dev --extra astro pytest tests/ -q
 
 build:
-	uv sync --reinstall-package og-smlm
+	uv sync --extra all --extra dev --reinstall-package og-smlm
 
 clean:
 	rm -f src/sfw/_cpp_sfw*.so

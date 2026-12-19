@@ -1,8 +1,7 @@
 """Speed/accuracy trade-off: fitted-Gaussian σ vs the true JWST PSF in C++.
 
-The C++ SFW backend now convolves with an arbitrary PSF kernel (`psf=` in
-:func:`sfw.create_runner`). This benchmark quantifies what that buys over the
-Gaussian-σ approximation:
+The solver accepts any PSF stamp (:class:`sfw.KernelPSF`). This benchmark
+measures what that gains over a Gaussian with a fitted width:
 
 - **Synthetic (ground truth):** inject known Diracs convolved with the real JWST
   PSF + noise, reconstruct with (a) a fitted Gaussian σ and (b) the true PSF, and
@@ -11,7 +10,7 @@ Gaussian-σ approximation:
 
 Usage
 -----
-    STPSF_PATH=$PWD/../stpsf-data uv run python examples/astro/bench_custom_psf.py
+    uv run python examples/astro/bench_custom_psf.py
 """
 
 from __future__ import annotations
@@ -24,19 +23,10 @@ import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import numpy as np
+from _common import DATA_DIR, even, require, rms
 
 import sfw
 from sfw import astro
-
-_DATA = Path(__file__).resolve().parents[2].parent / "ops-astro/data"
-
-
-def _even(n: int) -> int:
-    return n if n % 2 == 0 else n - 1
-
-
-def _rms(r: np.ndarray) -> float:
-    return float(np.sqrt(np.mean(r**2)))
 
 
 def _greedy_match(rec_x, gt_x, Nx, tol_px=2.0):
@@ -92,7 +82,7 @@ def synthetic(kernel, *, N=128, K=30, noise=0.01, regul=1e-3, max_iter=80, seed=
             "n": res.n_spikes,
             "n_match": n_match,
             "rmse": rmse,
-            "resid": _rms(img - model_fn(res)),
+            "resid": rms(img - model_fn(res)),
             "runtime": res.runtime,
         }
     return out, K
@@ -100,7 +90,7 @@ def synthetic(kernel, *, N=128, K=30, noise=0.01, regul=1e-3, max_iter=80, seed=
 
 def real(image, kernel, *, regul=8e-2, max_iter=200):
     img = astro.load_fits_image(image, normalize=True)
-    Ny, Nx = _even(img.shape[0]), _even(img.shape[1])
+    Ny, Nx = even(img.shape[0]), even(img.shape[1])
     img = img[:Ny, :Nx]
     sigma = astro.fit_gaussian_sigma(kernel) / Nx
     run_g = sfw.create_runner(
@@ -117,7 +107,7 @@ def real(image, kernel, *, regul=8e-2, max_iter=200):
 
 def main() -> None:
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("--image", type=Path, default=_DATA / "crop_clumpy_no_bg.fits")
+    p.add_argument("--image", type=Path, default=DATA_DIR / "crop_clumpy_no_bg.fits")
     p.add_argument("--filter", default="F444W")
     p.add_argument(
         "--psf-size", type=int, default=41, help="trim the JWST PSF stamp to this"
@@ -126,6 +116,7 @@ def main() -> None:
         "--out", type=Path, default=Path("reconstructions/bench_custom_psf.png")
     )
     args = p.parse_args()
+    require(args.image)
 
     try:
         import stpsf  # noqa: F401
@@ -136,7 +127,8 @@ def main() -> None:
         src = f"stpsf {args.filter}"
     except ImportError:
         kernel = astro.prepare_psf_kernel(
-            astro.jwst_psf_from_fits(_DATA / "PSF_F444W.fits"), size=args.psf_size
+            astro.jwst_psf_from_fits(require(DATA_DIR / "PSF_F444W.fits")),
+            size=args.psf_size,
         )
         src = "PSF_F444W.fits"
     print(
@@ -164,22 +156,20 @@ def main() -> None:
         f"{'method':<12}{'clumps':>8}{'resid RMS':>12}{'max|η|':>9}{'runtime(s)':>12}"
     )
     print(
-        f"{'gaussian':<12}{rg.n_spikes:>8}{_rms(resid_g):>12.4g}{rg.max_eta:>9.3f}{rg.runtime:>12.3f}"
+        f"{'gaussian':<12}{rg.n_spikes:>8}{rms(resid_g):>12.4g}{rg.max_eta:>9.3f}{rg.runtime:>12.3f}"
     )
     print(
-        f"{'true_psf':<12}{rk.n_spikes:>8}{_rms(resid_k):>12.4g}{rk.max_eta:>9.3f}{rk.runtime:>12.3f}"
+        f"{'true_psf':<12}{rk.n_spikes:>8}{rms(resid_k):>12.4g}{rk.max_eta:>9.3f}{rk.runtime:>12.3f}"
     )
 
     # ── Figure ───────────────────────────────────────────────────────────────
     fig, axes = plt.subplots(1, 3, figsize=(16, 5.2))
     axes[0].imshow(kernel, cmap="hot", origin="lower")
     axes[0].set_title(f"JWST PSF kernel ({src})")
-    sfw.render.plot_overlay(
-        rg.a, rg.positions, img, ax=axes[1], title=f"Gaussian-σ ({rg.n_spikes})"
-    )
-    sfw.render.plot_overlay(
-        rk.a, rk.positions, img, ax=axes[2], title=f"true PSF ({rk.n_spikes})"
-    )
+    for ax, rec, label in ((axes[1], rg, "Gaussian-σ"), (axes[2], rk, "true PSF")):
+        sfw.render.plot_overlay(
+            rec, img, ax=ax, title=f"{label} ({rec.n_spikes})", origin="lower"
+        )
     fig.tight_layout()
     args.out.parent.mkdir(parents=True, exist_ok=True)
     fig.savefig(args.out, dpi=120)

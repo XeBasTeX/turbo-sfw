@@ -27,6 +27,8 @@ from _helpers import (
     make_synth_frame,
 )
 
+from sfw import Grid
+
 REGUL = 5e-4
 
 
@@ -122,11 +124,11 @@ class TestOneSpike:
                 f"Energy increased: {nrj[i - 1]:.4e} -> {nrj[i]:.4e}"
             )
 
-    def test_candidate_atom_is_placed_at_the_peak_pixel_over_ny(self, backend):
+    def test_candidate_atom_is_placed_on_a_peak_pixel_centre(self, backend):
         """With the L-BFGS refinement disabled the atom stays where it was
-        seeded: pixel index / N (not / (N-1)), matching the sfw4blasso grid."""
+        inserted: a spike on pixel (32, 32) is inserted at 32 / (N-1), the
+        model's own pixel scale."""
         mod, dtype = backend
-        # The spike sits exactly on pixel (32, 32), i.e. at 32 / (N-1).
         acquis = make_synth_frame([[32 / (N_ECH - 1)] * 2], [1.0], dtype=dtype)
         res = mod.run_sfw(
             acquis,
@@ -138,7 +140,30 @@ class TestOneSpike:
             sigma=SIGMA,
         )
         assert res.n_spikes == 1
-        np.testing.assert_allclose(res.x, [32 / N_ECH, 32 / N_ECH], atol=1e-9)
+        np.testing.assert_allclose(
+            res.x, [32 / (N_ECH - 1), 32 / (N_ECH - 1)], atol=1e-9
+        )
+
+    @pytest.mark.parametrize("true_px", [(20.3, 40.7), (50.6, 9.2), (5.5, 58.45)])
+    def test_candidate_atom_is_placed_at_the_sub_pixel_peak(self, backend, true_px):
+        """The insertion point is the certificate's sub-pixel maximum, not the
+        peak pixel: within 0.15 px of the source before any refinement, and
+        so the joint step starts close to it."""
+        mod, dtype = backend
+        pos = [[c / (N_ECH - 1) for c in true_px]]
+        acquis = make_synth_frame(pos, [1.0], dtype=dtype)
+        res = mod.run_sfw(
+            acquis,
+            1e-4,
+            n_iter=1,
+            lbfgs_maxiter=0,
+            gauche=GAUCHE,
+            droit=DROIT,
+            sigma=SIGMA,
+        )
+        px = np.asarray(res.x, dtype=np.float64).reshape(-1, 2) * (N_ECH - 1)
+        assert res.n_spikes == 1
+        np.testing.assert_allclose(px[0], true_px, atol=0.15)
 
 
 class TestTwoSpikes:
@@ -359,7 +384,9 @@ def _objective(a, x, acquis, regul):
     a = np.asarray(a, dtype=np.float64)
     x = np.asarray(x, dtype=np.float64).reshape(-1, 2)
     Ny, Nx = acquis.shape
-    fwd = gaussian_forward(a, x, Ny, Nx, gauche=GAUCHE, droit=DROIT, sigma=SIGMA)
+    fwd = gaussian_forward(
+        a, x, Ny, Nx, grid=Grid.from_bounds(GAUCHE, DROIT, Nx), sigma=SIGMA
+    )
     resid = fwd - acquis.astype(np.float64)
     return 0.5 * float(np.sum(resid**2)) + regul * float(np.sum(np.abs(a)))
 
@@ -498,9 +525,10 @@ class TestGridEdges:
     Atoms may sit up to 2 sigma (3 px here) outside the frame, to explain the
     light a just-outside source spills into it.
 
-    What remains is bilinear-interpolation error: the model has a kink at
-    every integer position, and on a spot cut by the edge the joint step can
-    stall on one (up to ~0.4 px when the other coordinate is an integer).
+    The model is smooth in position, so a spot cut by the edge is localised
+    as precisely as one inside the frame. (A bilinear model stopped such a
+    spot on a pixel centre, up to ~0.4 px off, and kept a source just outside
+    on the last column.)
     """
 
     SIGMA_PX = 1.5
@@ -526,17 +554,10 @@ class TestGridEdges:
         mod, dtype = backend
         _, _, a, px = self._solve(mod, dtype, row_px, col_px)
         k = int(np.argmax(a))
-        # Was 0.5-1 px before; what remains is bilinear-interpolation error on
-        # a half-cut spot (a quarter of the spot, in the corner).
-        tol = 0.3 if row_px > 60 else 0.1
-        np.testing.assert_allclose(px[k], [row_px, col_px], atol=tol)
+        # 0.5-1 px with a circular convolution, up to 0.4 px with a bilinear
+        # model; what remains comes from the 4-sigma cut-off of the PSF.
+        np.testing.assert_allclose(px[k], [row_px, col_px], atol=0.03)
 
-    @pytest.mark.xfail(
-        strict=False,
-        reason="known limitation: leaving the frame needs the amplitude to "
-        "grow with the position, and the joint L-BFGS step often stalls at the "
-        "bilinear kink on the last column (cppoptlib always, Ceres sometimes)",
-    )
     @pytest.mark.parametrize("col_px", [64.0, 64.5])
     def test_source_just_outside_is_found_outside(self, backend, col_px):
         mod, dtype = backend
@@ -595,3 +616,23 @@ def test_ceres_rejects_invalid_lbfgs_memory(bad_memory):
         ceres.optimize_amplitudes(
             img, np.array([[0.5, 0.5]]), 1e-3, sigma=SIGMA, lbfgs_memory=bad_memory
         )
+
+
+def test_ceres_line_search_option():
+    """``line_search`` picks the Wolfe interpolation; the old name is gone."""
+    ceres = _import_backend("sfw._cpp_sfw_ceres")
+    y = make_synth_frame(np.array([[0.5, 0.5]]), np.array([1.0]), sigma=SIGMA)
+    kw = {"n_iter": 5, "gauche": GAUCHE, "droit": DROIT, "sigma": SIGMA}
+    assert ceres.run_sfw(y, 1e-3, line_search="QUADRATIC", **kw).n_spikes >= 1
+    with pytest.raises(TypeError, match="line_search_interpolation"):
+        ceres.run_sfw(y, 1e-3, line_search_interpolation="CUBIC", **kw)
+    with pytest.raises(ValueError, match="line_search"):
+        ceres.run_sfw(y, 1e-3, line_search="MORE_THUENTE", **kw)
+
+
+def test_backend_facts_match_solver_options():
+    """The extensions state the facts SolverOptions validates against."""
+    cpp = _import_backend("sfw._cpp_sfw")
+    assert cpp.fixed_lbfgs_memory == 10
+    assert "more_thuente" in cpp.line_searches
+    assert cpp.supports_float32

@@ -110,3 +110,71 @@ def test_source_is_recovered_on_either_fft_backend(mod):
     y = _frame(pos, [1.0])
     res = mod.run_sfw(y, 1e-3, n_iter=6, sigma=SIGMA)
     assert closest_dist(np.array(res.x).reshape(-1, 2), pos[0]) < 0.5 / 63
+
+
+@pytest.mark.parametrize("pixel", [0, 8])
+def test_initial_amplitude_uses_visible_psf_energy(mod, pixel):
+    kernel = np.outer([1.0, 2.0, 1.0], [1.0, 2.0, 1.0]) / 16
+    stamp = np.zeros((16, 16))
+    start = max(pixel - 1, 0)
+    stamp[start : pixel + 2, start : pixel + 2] = kernel[
+        start - pixel + 1 :, start - pixel + 1 :
+    ]
+    regul = 1e-3
+    res = mod.run_sfw(
+        0.13 * stamp,
+        regul,
+        n_iter=1,
+        sigma=SIGMA,
+        psf=kernel,
+        lbfgs_maxiter=0,
+        adaptive_seed=True,
+    )
+    # The seed is the exact line minimiser (<y, S> - regul) / ||S||^2, with S
+    # the solver's PSF stamp (the kernel's B-spline interpolant at integer
+    # offsets) cut to the frame.
+    from sfw._model import SplineModel
+
+    model_stamp = SplineModel.from_kernel(kernel).stamp()
+    r = model_stamp.shape[0] // 2
+    visible = np.pad(np.zeros((16, 16)), r)
+    visible[pixel : pixel + 2 * r + 1, pixel : pixel + 2 * r + 1] = model_stamp
+    visible = visible[r:-r, r:-r]
+    y = 0.13 * stamp
+    expected = (np.sum(y * visible) - regul) / np.sum(visible**2)
+    np.testing.assert_allclose(res.a, [expected])
+
+
+def test_adaptive_seed_retries_pruned_peak_only_once(mod):
+    # Pruning the entire proposal forces the same peak on every pass.
+    y = _frame([[0.5, 0.5]], [1.0])
+    for adaptive, checks in [(False, 2), (True, 3)]:
+        res = mod.run_sfw(
+            y, 1e-3, n_iter=10, sigma=SIGMA, tol=10.0, adaptive_seed=adaptive
+        )
+        assert res.stop_reason == "stalled"
+        assert len(res.energy) == checks
+        assert res.n_spikes == 0
+
+
+def test_wide_source_at_the_edge_is_not_stalled_early(mod):
+    """Regression: a source wider than the PSF ended "stalled" after a few atoms.
+
+    The atom inserted at the certificate peak slid away in the joint step, the
+    peak came back to the same pixel, and the solve stopped with max_eta near
+    2.7. The default adaptive_seed retry recovers and certifies.
+    """
+    import sfw
+
+    backend = "cpp" if mod.__name__.endswith("_cpp_sfw") else "ceres"
+    yy, xx = np.mgrid[:32, :32].astype(np.float64)
+    y = np.exp(-((yy - 12) ** 2 + (xx - 30) ** 2) / (2 * 1.5**2))
+    grid = sfw.Grid.unit(32)
+    psf = sfw.GaussianPSF(0.9)
+
+    res = sfw.create_runner(grid, psf, backend=backend, max_iter=100)(y, 1e-2)
+    assert res.max_eta < 1.1
+
+    off = sfw.SolverOptions(adaptive_seed=False)
+    old = sfw.create_runner(grid, psf, backend=backend, max_iter=100, options=off)
+    assert old(y, 1e-2).max_eta > 1.5  # the old behaviour is still reachable

@@ -97,6 +97,9 @@ local_scheme = "no-local-version"
 # Without a tag (shallow clones, sdist), fall back to this version so the
 # build doesn't fail outright. PKG-INFO from the sdist takes precedence.
 fallback_version = "0.1.0"
+# Skip tags that are not versions, such as epfl-2016-paper-data; without this
+# the nearest such tag fails the build.
+tag.strict = true
 
 # ---------------------------------------------------------------------------
 # cibuildwheel — pre-built binary wheels via GitHub Actions.

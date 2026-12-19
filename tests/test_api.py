@@ -9,6 +9,7 @@ import pytest
 from _helpers import PEDESTAL_TRUTH, closest_dist, pedestal_stack
 
 import sfw
+from sfw._backends import ceres_available
 
 N = 32
 PSF = sfw.GaussianPSF(1.5)
@@ -17,6 +18,11 @@ PSF = sfw.GaussianPSF(1.5)
 def _spot(row: float, col: float, *, shape=(N, N), amp: float = 1.0) -> np.ndarray:
     yy, xx = np.mgrid[: shape[0], : shape[1]]
     return amp * np.exp(-((yy - row) ** 2 + (xx - col) ** 2) / (2 * 1.5**2))
+
+
+needs_ceres = pytest.mark.skipif(
+    not ceres_available(), reason="Ceres backend not built"
+)
 
 
 # ── Grid positions ───────────────────────────────────────────────────────────
@@ -37,6 +43,7 @@ def test_grid_to_pixels_maps_the_last_column_to_droit():
 # ── Reconstruction ───────────────────────────────────────────────────────────
 
 
+@needs_ceres
 def test_reconstruction_is_backend_independent_and_picklable():
     frame = _spot(10.0, 20.0)
     recs = {
@@ -84,13 +91,6 @@ def test_stack_pipeline_keeps_only_in_frame_detections():
     assert closest_dist(px, [10.0, 10.0]) < 0.1
 
 
-def test_reconstruction_x_is_deprecated_flat_positions():
-    rec = sfw.create_runner(sfw.Grid.unit(N), PSF)(_spot(10, 20), 1e-3)
-    with pytest.warns(DeprecationWarning, match="positions"):
-        flat = rec.x
-    np.testing.assert_array_equal(flat, rec.positions.reshape(-1))
-
-
 # ── Runner and options ───────────────────────────────────────────────────────
 
 
@@ -110,6 +110,7 @@ def test_float_psf_is_a_width_in_grid_units():
     np.testing.assert_allclose(by_px.positions, by_grid.positions)
 
 
+@needs_ceres
 def test_options_apply_to_both_backends():
     options = sfw.SolverOptions(lbfgs_maxiter=20, merge_dist_px=1.0, tol=1e-6)
     for backend in ("cpp", "ceres"):
@@ -123,9 +124,16 @@ def test_options_apply_to_both_backends():
     ("backend", "options", "match"),
     [
         ("cpp", sfw.SolverOptions(lbfgs_memory=5), "fixed at 10"),
-        ("ceres", sfw.SolverOptions(dtype="float32"), "float32"),
+        pytest.param(
+            "ceres", sfw.SolverOptions(dtype="float32"), "float32", marks=needs_ceres
+        ),
         ("cpp", sfw.SolverOptions(line_search="cubic"), "line_search"),
-        ("ceres", sfw.SolverOptions(line_search="hager_zhang"), "line_search"),
+        pytest.param(
+            "ceres",
+            sfw.SolverOptions(line_search="hager_zhang"),
+            "line_search",
+            marks=needs_ceres,
+        ),
     ],
 )
 def test_options_one_backend_cannot_honour_are_rejected(backend, options, match):
@@ -206,7 +214,7 @@ def test_stack_results_are_in_data_units():
 def test_prepare_frame_and_runner_reproduce_the_pipeline():
     stack = pedestal_stack(n_frames=1)
     rec = sfw.reconstruct_stack(stack, 0.03, n_threads=1)
-    sub, regul = sfw.prepare_frame(stack[0])
+    sub, regul = sfw.prepare_frame(stack[0], psf=0.03)
     assert regul == pytest.approx(rec.reguls[0], rel=1e-9)
     single = sfw.create_runner(sfw.Grid.unit(stack.shape[2]), 0.03)(sub, regul)
     single_stack = sfw.StackReconstruction.from_results(
@@ -216,6 +224,37 @@ def test_prepare_frame_and_runner_reproduce_the_pipeline():
     pos_p, a_p = _significant(rec)
     np.testing.assert_allclose(pos_s, pos_p, atol=1e-3)
     np.testing.assert_allclose(a_s, a_p, rtol=2e-2)
+
+
+def test_results_report_the_regul_they_were_solved_with():
+    stack = pedestal_stack(n_frames=2)
+    rec = sfw.reconstruct_stack(stack, 0.03, n_threads=1)
+    np.testing.assert_allclose([r.regul for r in rec.results], rec.reguls)
+
+    run = sfw.create_runner(sfw.Grid.unit(stack.shape[2]), 0.03)
+    assert run(_spot(10, 20), 1e-3).regul == 1e-3
+    sub, lam = sfw.prepare_frame(stack[0], regul="certificate", psf=0.03)
+    assert run(stack[0], "certificate").regul == pytest.approx(lam, rel=1e-12)
+    batch = run.run_batch(np.stack([sub, sub]), [lam, 2 * lam], n_threads=1)
+    assert [r.regul for r in batch] == [lam, 2 * lam]
+    assert batch[0].scaled(10.0).regul == pytest.approx(10.0 * lam)
+
+
+def test_prepare_frame_regul_modes():
+    frame = pedestal_stack(n_frames=1)[0]
+    sub, lam = sfw.prepare_frame(frame, regul=0.05)
+    np.testing.assert_array_equal(sub, sfw.prepare_frame(frame)[0])
+    assert lam == 0.05
+    with pytest.raises(ValueError, match="either"):
+        sfw.prepare_frame(frame, 3.0, regul=0.05)
+    with pytest.raises(ValueError, match="lambda_scale"):
+        sfw.prepare_frame(frame, -1.0)
+
+
+def test_prepare_frame_points_a_method_name_to_regul():
+    frame = pedestal_stack(n_frames=1)[0]
+    with pytest.raises(TypeError, match="regul='certificate'"):
+        sfw.prepare_frame(frame, "certificate", psf=PSF)  # ty: ignore[invalid-argument-type]
 
 
 def test_fixed_regul_overrides_lambda_scale():

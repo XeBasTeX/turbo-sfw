@@ -54,7 +54,7 @@ def test_recovers_varied_sigmas(sigma_true):
 def test_check_sigma_warns_on_mismatch():
     frames = gaussian_stack(n_frames=4, n_spots_per_frame=20, sigma_px=1.5)
     with pytest.warns(UserWarning, match="differs"):
-        result = check_sigma(3.0, frames)
+        result = check_sigma(GaussianPSF(3.0), frames)
     assert result.assumed_px == 3.0
     assert result.measured_px == pytest.approx(1.5, rel=0.15)
     assert result.rel_diff is not None and result.rel_diff > 0.2
@@ -69,8 +69,13 @@ def test_check_sigma_silent_when_consistent(recwarn):
 
 def test_check_sigma_warns_when_nothing_to_measure():
     with pytest.warns(UserWarning, match="no isolated spots"):
-        result = check_sigma(1.5, np.zeros((64, 64)))
+        result = check_sigma(GaussianPSF(1.5), np.zeros((64, 64)))
     assert result.measured_px is None
+
+
+def test_check_sigma_rejects_a_bare_float():
+    with pytest.raises(TypeError, match="GaussianPSF"):
+        check_sigma(1.5, np.zeros((64, 64)))  # ty: ignore[invalid-argument-type]
 
 
 def test_estimate_psf_sigma_accepts_a_single_frame_and_a_stack():
@@ -84,6 +89,21 @@ class TestPSFModels:
     def test_gaussian_rejects_non_positive_width(self):
         with pytest.raises(ValueError, match="sigma_px"):
             GaussianPSF(0.0)
+
+    def test_gaussian_rejects_a_missing_width_clearly(self):
+        """estimate_psf_sigma returns None on frames without isolated spots."""
+        with pytest.raises(TypeError, match="estimate_psf_sigma returns None"):
+            GaussianPSF(None)  # ty: ignore[invalid-argument-type]
+
+    @pytest.mark.parametrize("bad", ["1.5", True, np.array([1.5])])
+    def test_gaussian_rejects_non_numbers(self, bad):
+        with pytest.raises(TypeError, match="real number"):
+            GaussianPSF(bad)
+
+    def test_gaussian_stores_a_plain_float(self):
+        psf = GaussianPSF(np.float32(1.5))  # ty: ignore[invalid-argument-type]
+        assert type(psf.sigma_px) is float
+        assert hash(psf) == hash(GaussianPSF(1.5))
 
     def test_kernel_is_normalised_read_only_and_fitted(self):
         yy, xx = np.mgrid[-7:8, -7:8]
@@ -101,3 +121,12 @@ class TestPSFModels:
     def test_kernel_rejects_invalid_stamps(self, stamp):
         with pytest.raises(ValueError):
             KernelPSF(stamp, sigma_px=1.0)
+
+
+def test_tolerates_nan_pixels():
+    """Masked pixels are filled, and an all-NaN frame is skipped."""
+    frames = gaussian_stack(n_frames=4, n_spots_per_frame=15, sigma_px=1.5, seed=3)
+    frames[0][0, 0] = np.nan
+    frames.append(np.full_like(frames[0], np.nan))
+    est = estimate_psf_sigma(frames)
+    assert est == pytest.approx(1.5, rel=0.1)

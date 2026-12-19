@@ -26,8 +26,6 @@ def make_synth_frame(
     N: int = N_ECH,
     Ny: int | None = None,
     sigma: float = SIGMA,
-    gauche: float = GAUCHE,
-    droit: float = DROIT,
     noise: float = 0.0,
     seed: int = 0,
     dtype=np.float32,
@@ -40,6 +38,7 @@ def make_synth_frame(
     differ to exercise the rectangular code paths. ``noise > 0`` adds zero-mean
     Gaussian noise from a seeded ``np.random.default_rng``.
     """
+    from sfw import Grid
     from sfw.astro import gaussian_forward
 
     Nx = int(N)
@@ -47,7 +46,7 @@ def make_synth_frame(
     a = np.asarray(amplitudes, dtype=np.float64)
     x = np.asarray(positions, dtype=np.float64).reshape(-1, 2)
     img = gaussian_forward(
-        a, x, Ny_eff, Nx, gauche=gauche, droit=droit, sigma=sigma
+        a, x, Ny_eff, Nx, grid=Grid.from_bounds(GAUCHE, DROIT, Nx), sigma=sigma
     ).astype(dtype)
     if noise > 0.0:
         rng = np.random.default_rng(seed)

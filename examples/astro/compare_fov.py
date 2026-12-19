@@ -12,7 +12,7 @@ the model explains more of the image).
 
 Usage
 -----
-    STPSF_PATH=$PWD/../stpsf-data uv run python examples/astro/compare_fov.py
+    uv run python examples/astro/compare_fov.py
 """
 
 from __future__ import annotations
@@ -26,24 +26,15 @@ import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import numpy as np
+from _common import DATA_DIR, even, require, rms
 
 import sfw
 from sfw import astro
 
-_DATA = Path(__file__).resolve().parents[2].parent / "ops-astro/data"
-
-
-def _even(n: int) -> int:
-    return n if n % 2 == 0 else n - 1
-
-
-def _rms(r: np.ndarray) -> float:
-    return float(np.sqrt(np.mean(r**2)))
-
 
 def main() -> None:
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("--image", type=Path, default=_DATA / "large_cutout_nohdr.fits")
+    p.add_argument("--image", type=Path, default=DATA_DIR / "large_cutout_nohdr.fits")
     p.add_argument("--filter", default="F444W")
     p.add_argument("--regul", type=float, default=8e-2)
     p.add_argument("--max-iter", type=int, default=300)
@@ -53,15 +44,16 @@ def main() -> None:
     p.add_argument("--det-region", type=int, nargs=4, default=[0, 2048, 0, 2048])
     p.add_argument("--out", type=Path, default=Path("reconstructions/compare_fov.png"))
     args = p.parse_args()
+    require(args.image)
 
     try:
         import stpsf  # noqa: F401
     except ImportError:
-        print("[!] stpsf not installed — install with `uv pip install -e '.[astro]'`.")
+        print("[!] stpsf not installed — install it with `uv sync --extra astro`.")
         return
 
     img = astro.load_fits_image(args.image, normalize=True)
-    Ny, Nx = _even(img.shape[0]), _even(img.shape[1])
+    Ny, Nx = even(img.shape[0]), even(img.shape[1])
     img = img[:Ny, :Nx]
     print(f"[+] {args.image.name}: {Ny}x{Nx}")
 
@@ -132,21 +124,21 @@ def main() -> None:
     print(hdr)
     print(
         f"{'non-FoV (const σ, patched)':<28}{sig_center:>12.3f}"
-        f"{t_const:>12.2f}{fr_const.n_spikes:>9}{_rms(resid_const):>12.4g}"
+        f"{t_const:>12.2f}{fr_const.n_spikes:>9}{rms(resid_const):>12.4g}"
     )
     print(
         f"{'FoV (per-patch σ, patched)':<28}{f'{sg.min():.3f}-{sg.max():.3f}':>12}"
-        f"{t_fov:>12.2f}{fr_fov.n_spikes:>9}{_rms(resid_fov):>12.4g}"
+        f"{t_fov:>12.2f}{fr_fov.n_spikes:>9}{rms(resid_fov):>12.4g}"
     )
     print(
         f"{'full-frame (const σ, ref)':<28}{sig_center:>12.3f}"
-        f"{t_full:>12.2f}{res_full.n_spikes:>9}{_rms(resid_full):>12.4g}"
+        f"{t_full:>12.2f}{res_full.n_spikes:>9}{rms(resid_full):>12.4g}"
     )
     print(f"\n[i] σ-map preprocessing (one-off): {t_map:.1f}s")
     dn = fr_fov.n_spikes - fr_const.n_spikes
     print(
         f"[i] FoV vs non-FoV: Δclumps={dn:+d}, "
-        f"Δresid RMS={_rms(resid_fov) - _rms(resid_const):+.3g}, "
+        f"Δresid RMS={rms(resid_fov) - rms(resid_const):+.3g}, "
         f"runtime ×{t_fov / max(t_const, 1e-9):.2f}"
     )
 
@@ -167,8 +159,8 @@ def main() -> None:
     fig.colorbar(im, ax=axes[0, 2])
     vmax = max(np.abs(resid_const).max(), np.abs(resid_fov).max())
     for ax, r, t in (
-        (axes[1, 0], resid_const, f"non-FoV residual (RMS={_rms(resid_const):.3g})"),
-        (axes[1, 1], resid_fov, f"FoV residual (RMS={_rms(resid_fov):.3g})"),
+        (axes[1, 0], resid_const, f"non-FoV residual (RMS={rms(resid_const):.3g})"),
+        (axes[1, 1], resid_fov, f"FoV residual (RMS={rms(resid_fov):.3g})"),
     ):
         im = ax.imshow(r, cmap="seismic", origin="lower", vmin=-vmax, vmax=vmax)
         ax.set_title(t)

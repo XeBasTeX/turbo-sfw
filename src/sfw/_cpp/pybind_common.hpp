@@ -10,13 +10,16 @@
 //   B::kModuleDoc, B::kOptionsDoc   module docstring; docs of its keywords
 //   B::kDefaultTol                  default amplitude pruning threshold
 //   B::kSupportsFloat32             whether dtype='float32' is accepted
-//   B::Options                      parsed backend-specific settings
-//   B::parse(OptionReader &, SFWConfig &) -> Options
+//   B::kLineSearches                accepted `line_search` values, default
+//   first B::kFixedLbfgsMemory            the L-BFGS memory, or 0 if
+//   configurable B::Options                      parsed backend-specific
+//   settings B::parse(OptionReader &, SFWConfig &) -> Options
 //   B::with_solver<T>(model, acq, cfg, opts, fn)
 //                                   calls fn(solver), solver an InnerSolver<T>
 
 #pragma once
 
+#include "fft.hpp"
 #include "forward_model.hpp"
 #include "grid.hpp"
 #include "sfw.hpp"
@@ -33,6 +36,8 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <iterator>
+#include <mutex>
 #include <optional>
 #include <span>
 #include <stdexcept>
@@ -88,9 +93,7 @@ public:
     if (!remaining_.contains(key)) {
       return fallback;
     }
-    const py::object value = remaining_[key];
-    PyDict_DelItemString(remaining_.ptr(), key);
-    return value.cast<V>();
+    return remaining_.attr("pop")(key).template cast<V>();
   }
 
   void finish(std::string_view function) const {
@@ -113,6 +116,8 @@ concept SolverBackend = requires(OptionReader &r, SFWConfig &cfg) {
   { B::kOptionsDoc } -> std::convertible_to<std::string_view>;
   { B::kDefaultTol } -> std::convertible_to<double>;
   { B::kSupportsFloat32 } -> std::convertible_to<bool>;
+  { B::kFixedLbfgsMemory } -> std::convertible_to<int>;
+  { B::kLineSearches[0] } -> std::convertible_to<std::string_view>;
   { B::parse(r, cfg) } -> std::same_as<typename B::Options>;
 };
 
@@ -190,6 +195,29 @@ template <std::floating_point T>
   };
 }
 
+// A validated (Ny, Nx) acquisition viewed in place. `owner` keeps the
+// (possibly converted) NumPy buffer alive for as long as `acq` is used.
+template <std::floating_point T> struct FrameView {
+  CArray<T> owner;
+  GridSpec grid;
+  Eigen::Map<const Mat<T>> acq;
+};
+
+template <std::floating_point T>
+[[nodiscard]] FrameView<T> parse_frame(const py::object &acquis, double gauche,
+                                       double droit) {
+  auto owner = py::cast<CArray<T>>(acquis);
+  const auto buf = owner.request();
+  if (buf.ndim != 2) {
+    throw std::invalid_argument("acquis must be a 2D array");
+  }
+  const GridSpec grid = frame_grid(buf, 0, gauche, droit);
+  const Eigen::Map<const Mat<T>> acq(static_cast<const T *>(buf.ptr), grid.ny,
+                                     grid.nx);
+  validate_acquisition<T>(acq, grid);
+  return {.owner = std::move(owner), .grid = grid, .acq = acq};
+}
+
 // Run `fn.template operator()<T>()` for the requested dtype, refusing float32
 // on backends that do not support it (without instantiating that path).
 template <SolverBackend B, typename R, typename Fn>
@@ -256,25 +284,18 @@ run_sfw_entry(const py::object &acquis, double regul, int n_iter, double gauche,
       .merge_dist = merge_dist,
   };
   OptionReader reader(kwargs);
+  cfg.adaptive_seed = reader.take<bool>("adaptive_seed", true);
   const auto opts = B::parse(reader, cfg);
   reader.finish("run_sfw");
 
   return dispatch_backend_dtype<B, SFWResult>(
       dtype, [&]<std::floating_point T> {
         const auto kernel = psf_to_mat<T>(psf);
-        const auto acquis_np = py::cast<CArray<T>>(acquis);
-        const auto buf = acquis_np.request();
-        if (buf.ndim != 2) {
-          throw std::invalid_argument("acquis must be a 2D array");
-        }
-        const GridSpec grid = frame_grid(buf, 0, gauche, droit);
-        const Eigen::Map<const Mat<T>> acq(static_cast<const T *>(buf.ptr),
-                                           grid.ny, grid.nx);
-        validate_acquisition<T>(acq, grid);
+        const auto frame = parse_frame<T>(acquis, gauche, droit);
         cfg.validate();
 
         const py::gil_scoped_release release;
-        return solve_frame<B, T>(acq, grid, cfg, opts,
+        return solve_frame<B, T>(frame.acq, frame.grid, cfg, opts,
                                  kernel ? &*kernel : nullptr);
       });
 }
@@ -301,24 +322,16 @@ optimize_amplitudes_entry(const py::object &acquis, const py::object &x_obj,
   return dispatch_backend_dtype<B, py::tuple>(
       dtype, [&]<std::floating_point T> {
         const auto kernel = psf_to_mat<T>(psf);
-        const auto acquis_np = py::cast<CArray<T>>(acquis);
-        const auto buf = acquis_np.request();
-        if (buf.ndim != 2) {
-          throw std::invalid_argument("acquis must be a 2D array");
-        }
-        const GridSpec grid = frame_grid(buf, 0, gauche, droit);
-        const Eigen::Map<const Mat<T>> acq(static_cast<const T *>(buf.ptr),
-                                           grid.ny, grid.nx);
+        const auto frame = parse_frame<T>(acquis, gauche, droit);
         const PosMat<T> x = parse_positions_2d<T>(py::cast<CArray<T>>(x_obj));
-        validate_acquisition<T>(acq, grid);
         cfg.validate(/*allow_zero_regul=*/true);
         const auto a0 = parse_optional_a0<T>(a0_obj, x.rows());
 
         std::pair<Vec<T>, double> out;
         {
           const py::gil_scoped_release release;
-          out = solve_amplitudes<B, T>(acq, x, grid, cfg, opts, nonneg,
-                                       a0 ? &*a0 : nullptr,
+          out = solve_amplitudes<B, T>(frame.acq, x, frame.grid, cfg, opts,
+                                       nonneg, a0 ? &*a0 : nullptr,
                                        kernel ? &*kernel : nullptr);
         }
         return py::make_tuple(vec_to_numpy<T>(out.first), out.second);
@@ -342,6 +355,7 @@ run_sfw_batch_entry(const CArray<double> &batch_np,
       .merge_dist = merge_dist,
   };
   OptionReader reader(kwargs);
+  base_cfg.adaptive_seed = reader.take<bool>("adaptive_seed", true);
   const auto opts = B::parse(reader, base_cfg);
   reader.finish("run_sfw_batch");
   const auto kernel = psf_to_mat<double>(psf);
@@ -445,13 +459,12 @@ run_sfw_batch_entry(const CArray<double> &batch_np,
       static_cast<py::ssize_t>(N_out_x),
   });
   float *out_ptr = out.mutable_data();
-  std::memset(out_ptr, 0,
-              sizeof(float) * static_cast<size_t>(n_frames) *
-                  static_cast<size_t>(N_out_y) * static_cast<size_t>(N_out_x));
-
   const double *a_ptr = a_np.data();
   const double *x_ptr = x_np.data();
   const py::gil_scoped_release release;
+  std::memset(out_ptr, 0,
+              sizeof(float) * static_cast<size_t>(n_frames) *
+                  static_cast<size_t>(N_out_y) * static_cast<size_t>(N_out_x));
   render_splat_offsets<float>(a_ptr, x_ptr, offsets, out_ptr, grid, sigma,
                               n_threads, radius_sigmas);
   return out;
@@ -510,7 +523,9 @@ inline void register_common_bindings(py::module_ &m) {
       .def_readonly("energy", &SFWResult::energy)
       .def_readonly("max_eta", &SFWResult::max_eta)
       .def_readonly("runtime", &SFWResult::runtime)
-      .def_readonly("stop_reason", &SFWResult::stop_reason);
+      .def_property_readonly("stop_reason", [](const SFWResult &r) {
+        return std::string(to_string(r.stop_reason));
+      });
 
   m.def("render_splat", &render_splat_entry, py::arg("a"), py::arg("x"),
         py::arg("offsets"), py::arg("N_out_y"), py::arg("N_out_x"),
@@ -541,9 +556,19 @@ template <SolverBackend B> void register_backend(py::module_ &m) {
   m.doc() = std::string(B::kModuleDoc);
   register_common_bindings(m);
 
+  // Backend facts the Python layer validates against, so they are stated once.
+  m.attr("default_tol") = B::kDefaultTol;
+  m.attr("supports_float32") = B::kSupportsFloat32;
+  m.attr("fixed_lbfgs_memory") = B::kFixedLbfgsMemory;
+  py::tuple line_searches(std::size(B::kLineSearches));
+  for (std::size_t i = 0; i < std::size(B::kLineSearches); ++i) {
+    line_searches[i] = std::string(B::kLineSearches[i]);
+  }
+  m.attr("line_searches") = line_searches;
+
   m.def("run_sfw", &run_sfw_entry<B>, py::arg("acquis"), py::arg("regul"),
         py::arg("n_iter") = 10, py::arg("gauche") = 0.0, py::arg("droit") = 1.0,
-        py::arg("sigma") = 0.02, py::arg("lbfgs_maxiter") = 50,
+        py::arg("sigma") = 0.02, py::arg("lbfgs_maxiter") = 200,
         py::arg("tol") = B::kDefaultTol, py::arg("merge_dist") = -1.0,
         py::arg("dtype") = "float64", py::arg("psf") = py::none(),
         run_doc.c_str());
@@ -551,14 +576,14 @@ template <SolverBackend B> void register_backend(py::module_ &m) {
   m.def("optimize_amplitudes", &optimize_amplitudes_entry<B>, py::arg("acquis"),
         py::arg("x"), py::arg("regul"), py::arg("a0") = py::none(),
         py::arg("gauche") = 0.0, py::arg("droit") = 1.0,
-        py::arg("sigma") = 0.02, py::arg("lbfgs_maxiter") = 50,
+        py::arg("sigma") = 0.02, py::arg("lbfgs_maxiter") = 200,
         py::arg("dtype") = "float64", py::arg("nonneg") = false,
         py::arg("psf") = py::none(), optimize_doc.c_str());
 
   m.def("run_sfw_batch", &run_sfw_batch_entry<B>, py::arg("batch"),
         py::arg("reguls"), py::arg("n_iter") = 10, py::arg("gauche") = 0.0,
         py::arg("droit") = 1.0, py::arg("sigma") = 0.02,
-        py::arg("lbfgs_maxiter") = 50, py::arg("tol") = B::kDefaultTol,
+        py::arg("lbfgs_maxiter") = 200, py::arg("tol") = B::kDefaultTol,
         py::arg("merge_dist") = -1.0, py::arg("n_threads") = 0,
         py::arg("psf") = py::none(), batch_doc.c_str());
 }

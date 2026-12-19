@@ -86,6 +86,31 @@ class TestEstimateBackground:
             f"Gradient bg: expected ~{true_bg_median:.4f} (spatial median), "
             f"got {est.level:.4f}"
         )
+        # The 2-D deterministic surface must track the linear gradient itself,
+        # not only its spatial median.
+        true_surface = np.outer(grad, np.ones(N, dtype=np.float32))
+        rmse_2d = float(np.sqrt(np.mean((est.map - true_surface) ** 2)))
+        assert rmse_2d < 5e-4, f"2-D gradient RMSE too large: {rmse_2d:.6f}"
+
+    def test_curved_halo_under_sources(self):
+        """2-D surface tracks a smooth halo underneath emitters and stays read-only."""
+        rng = np.random.default_rng(7)
+        ny, nx = 64, 64
+        yy, xx = np.mgrid[:ny, :nx]
+        halo = 150.0 + 200.0 * np.exp(
+            -((yy - 28.0) ** 2 + (xx - 34.0) ** 2) / (2.0 * 14.0**2)
+        )
+        spots = np.zeros_like(halo)
+        for r, c in [(26.0, 32.0), (30.0, 36.0), (16.0, 18.0), (48.0, 46.0)]:
+            spots += 400.0 * np.exp(-((yy - r) ** 2 + (xx - c) ** 2) / (2.0 * 1.5**2))
+        frame = halo + spots + rng.normal(0.0, 5.0, size=(ny, nx))
+
+        est = estimate_background(frame, sigma_px=1.5)
+        assert est.map.shape == (ny, nx)
+        with pytest.raises(ValueError):
+            est.map[0, 0] = 0.0
+        assert float(np.sqrt(np.mean((est.map - halo) ** 2))) < 8.0
+        assert est.noise_std == pytest.approx(5.0, rel=0.25)
 
     @pytest.mark.parametrize("noise", [5e-4, 1e-3, 1e-2])
     def test_noise_std_matches_true_noise(self, noise):
@@ -94,3 +119,22 @@ class TestEstimateBackground:
         frame = _make_frame((128, 128), bg=0.05, noise_std=noise, rng=rng)
         est = estimate_background(frame)
         assert est.noise_std == pytest.approx(noise, rel=0.10)
+
+    def test_localized_corner_halo_is_removed(self):
+        """A halo covering a small part of the frame must not be flattened."""
+        rng = np.random.default_rng(0)
+        yy, xx = np.mgrid[:256, :256]
+        halo = 200.0 + 250.0 * np.exp(-((yy - 50) ** 2 + (xx - 50) ** 2) / (2 * 20**2))
+        est = estimate_background(halo + rng.normal(0.0, 6.0, halo.shape))
+        assert np.abs(est.map - halo).max() < 15.0
+
+    @pytest.mark.parametrize("kind", ["poisson", "clipped"])
+    def test_noise_std_on_frames_tied_at_the_floor(self, kind):
+        rng = np.random.default_rng(0)
+        if kind == "poisson":
+            frame = rng.poisson(0.3, (64, 64)).astype(float)
+        else:
+            frame = np.maximum(rng.normal(0.0, 5.0, (64, 64)), 0.0)
+        est = estimate_background(frame)
+        assert est.noise_std == pytest.approx(frame.std(), rel=0.2)
+        assert est.level == pytest.approx(frame.mean(), rel=0.3)

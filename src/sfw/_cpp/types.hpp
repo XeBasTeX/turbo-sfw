@@ -8,13 +8,14 @@
 #include <atomic>
 #include <complex>
 #include <concepts>
+#include <cstddef>
+#include <cstdint>
 #include <exception>
 #include <mutex>
-#include <string>
+#include <string_view>
 #include <thread>
-#include <utility>
 #include <vector>
-#include <version>
+#include <version> // IWYU pragma: keep (defines __cpp_lib_jthread)
 
 namespace sfw {
 
@@ -36,6 +37,26 @@ using PosMat = Eigen::Matrix<T, Eigen::Dynamic, 2, Eigen::RowMajor>;
 
 // ── SFW result (shared between Python modules via py::module_local()) ───────
 
+// Why the outer loop ended.
+enum class StopReason : std::uint8_t {
+  Certificate, // max eta <= 1: converged
+  Stalled,     // the peak repeated, or recovery stopped improving the fit
+  MaxIter,     // the iteration cap was reached: not converged
+};
+
+// The name Python sees in Reconstruction.stop_reason.
+[[nodiscard]] constexpr std::string_view to_string(StopReason r) noexcept {
+  switch (r) {
+  case StopReason::Certificate:
+    return "certificate";
+  case StopReason::Stalled:
+    return "stalled";
+  case StopReason::MaxIter:
+    return "max_iter";
+  }
+  return "max_iter";
+}
+
 struct SFWResult {
   std::vector<double> a;
   std::vector<double> x;
@@ -43,8 +64,7 @@ struct SFWResult {
   std::vector<double> energy;
   double max_eta = 0.0;
   double runtime = 0.0;
-  // Why the outer loop ended: "certificate", "stalled", or "max_iter".
-  std::string stop_reason;
+  StopReason stop_reason = StopReason::MaxIter;
 };
 
 // ── Thread primitive (jthread when available, std::thread fallback) ─────────
