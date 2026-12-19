@@ -184,6 +184,10 @@ copy:
 	sed -i.bak 's|github.com/$(PRIVATE_REPO)|github.com/$(PUBLIC_REPO)|g' \
 	  "$(PUBLIC_DIR)/pyproject.toml"
 	@rm "$(PUBLIC_DIR)/pyproject.toml.bak"
+	@# Lint the mirror exactly as its CI does (locked ruff), so a red public
+	@# repo is caught here rather than after the push.
+	cd "$(PUBLIC_DIR)" && uv sync --frozen --extra dev --no-install-project \
+	  && uv run --frozen ruff format --check . && uv run --frozen ruff check .
 	@echo
 	@echo "Synced to $(PUBLIC_DIR)."
 	@echo "URLs rewritten: $(PRIVATE_REPO) → $(PUBLIC_REPO)"
